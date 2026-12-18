@@ -1,0 +1,10 @@
+#!/bin/sh
+# The Mutable Instruments build scripts call a bare `python` and need Python 2.7
+# with numpy/scipy. This shim points that one name at the Monsoon Python 2.7
+# environment without putting the rest of that environment on PATH.
+MONSOON_PY27="${MONSOON_PY27:-$HOME/opt/monsoon-py27}"
+if [ ! -x "$MONSOON_PY27/bin/python" ]; then
+  echo "devtools/bin/python: no Python 2.7 env at $MONSOON_PY27 (run devtools/setup.sh)" >&2
+  exit 127
+fi
+exec "$MONSOON_PY27/bin/python" "$@"
