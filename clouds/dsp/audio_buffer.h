@@ -41,6 +41,14 @@
 const int32_t kCrossFadeSize = 256;
 const int32_t kInterpolationTail = 8;
 
+// Monsoon: RESOLUTION_10_BIT_BLOCK_FLOAT stores each block of 32 samples in
+// 41 bytes: a byte holding the right shift (0 to 7) the whole block shares,
+// then 32 10-bit mantissas packed LSB first. The shift comes from the
+// block's loudest sample, so quiet blocks keep all 16 bits and loud ones
+// lose only what their own level covers. 10.25 bits a sample instead of 16.
+const int32_t kBlockFloatSize = 32;
+const int32_t kBlockFloatBytes = 41;
+
 namespace clouds {
 
 enum Resolution {
@@ -48,6 +56,7 @@ enum Resolution {
   RESOLUTION_8_BIT,
   RESOLUTION_8_BIT_DITHERED,
   RESOLUTION_8_BIT_MU_LAW,
+  RESOLUTION_10_BIT_BLOCK_FLOAT,  // Monsoon: see kBlockFloatSize
 };
 
 enum InterpolationMethod {
@@ -72,7 +81,12 @@ class AudioBuffer {
     write_head_ = 0;
     quantization_error_ = 0.0f;
     crossfade_counter_ = 0;
-    if (resolution == RESOLUTION_16_BIT) {
+    if (resolution == RESOLUTION_10_BIT_BLOCK_FLOAT) {
+      // Here size is in bytes. One block past the end repeats block 0, so
+      // interpolation can read past the last sample without wrapping.
+      size_ = (size / kBlockFloatBytes - 1) * kBlockFloatSize;
+      std::fill(&s8_[0], &s8_[size], 0);
+    } else if (resolution == RESOLUTION_16_BIT) {
       std::fill(&s16_[0], &s16_[size], 0);
     } else {
       std::fill(
@@ -84,7 +98,9 @@ class AudioBuffer {
   }
   
   inline void Resync(int32_t head) {
-    write_head_ = head;
+    write_head_ = resolution == RESOLUTION_10_BIT_BLOCK_FLOAT
+        ? head - head % kBlockFloatSize
+        : head;
     crossfade_counter_ = 0;
   }
   
@@ -140,6 +156,8 @@ class AudioBuffer {
           }
         }
       }
+    } else if (resolution == RESOLUTION_10_BIT_BLOCK_FLOAT) {
+      WriteBlockFloat(in, size, stride);
     } else if (write && !crossfade_counter_ && 
         resolution == RESOLUTION_16_BIT &&
         write_head_ >= kInterpolationTail && write_head_ < (size_ - size)) {
@@ -152,14 +170,7 @@ class AudioBuffer {
       }
     } else {
       while (size--) {
-        float sample = *in;
-        if (crossfade_counter_) {
-          --crossfade_counter_;
-          float tail_sample = tail_[kCrossFadeSize - crossfade_counter_];
-          float gain = crossfade_counter_ * (1.0f / float(kCrossFadeSize));
-          sample += (tail_sample / 32768.0f - sample) * gain;
-        }
-        Write(sample);
+        Write(CrossfadeTail(*in));
         in += stride;
       }
     }
@@ -203,6 +214,9 @@ class AudioBuffer {
     if (resolution == RESOLUTION_16_BIT) {
       x0 = s16_[integral];
       scale = 1.0f / 32768.0f;
+    } else if (resolution == RESOLUTION_10_BIT_BLOCK_FLOAT) {
+      x0 = ReadBlockFloat(integral);
+      scale = 1.0f / 32768.0f;
     } else if (resolution == RESOLUTION_8_BIT_MU_LAW) {
       x0 = MuLaw2Lin(s8_[integral]);
       scale = 1.0f / 32768.0f;
@@ -225,6 +239,10 @@ class AudioBuffer {
     if (resolution == RESOLUTION_16_BIT) {
       x0 = s16_[integral];
       x1 = s16_[integral + 1];
+      scale = 1.0f / 32768.0f;
+    } else if (resolution == RESOLUTION_10_BIT_BLOCK_FLOAT) {
+      x0 = ReadBlockFloat(integral);
+      x1 = ReadBlockFloat(integral + 1);
       scale = 1.0f / 32768.0f;
     } else if (resolution == RESOLUTION_8_BIT_MU_LAW) {
       x0 = MuLaw2Lin(s8_[integral]);
@@ -254,6 +272,26 @@ class AudioBuffer {
       x1 = s16_[integral + 2];
       x2 = s16_[integral + 3];
       scale = 1.0f / 32768.0f;
+    } else if (resolution == RESOLUTION_10_BIT_BLOCK_FLOAT) {
+      const uint32_t i = static_cast<uint32_t>(integral);
+      const uint32_t first = i % kBlockFloatSize;
+      if (first <= kBlockFloatSize - 4) {
+        // The 4 samples are in one block: its exponent goes into |scale|
+        // (a power of 2, so the result is the same).
+        const uint8_t* block = block_float_data(i / kBlockFloatSize);
+        const uint32_t bit = first * 10;
+        xm1 = BlockFloatMantissa(block, bit);
+        x0 = BlockFloatMantissa(block, bit + 10);
+        x1 = BlockFloatMantissa(block, bit + 20);
+        x2 = BlockFloatMantissa(block, bit + 30);
+        scale = static_cast<float>(1 << block[0]) / 32768.0f;
+      } else {
+        xm1 = ReadBlockFloat(integral);
+        x0 = ReadBlockFloat(integral + 1);
+        x1 = ReadBlockFloat(integral + 2);
+        x2 = ReadBlockFloat(integral + 3);
+        scale = 1.0f / 32768.0f;
+      }
     } else if (resolution == RESOLUTION_8_BIT_MU_LAW) {
       xm1 = MuLaw2Lin(s8_[integral]);
       x0 = MuLaw2Lin(s8_[integral + 1]);
@@ -281,6 +319,107 @@ class AudioBuffer {
   inline int32_t head() const { return write_head_; }
   
  private:
+  inline uint8_t* block_float_data(int32_t block) const {
+    return reinterpret_cast<uint8_t*>(s8_) + block * kBlockFloatBytes;
+  }
+
+  // The 10-bit mantissa that starts |bit| bits into |block|'s samples.
+  static inline int32_t BlockFloatMantissa(const uint8_t* block,
+                                           uint32_t bit) {
+    const uint8_t* p = block + 1 + bit / 8;
+    const uint32_t word = p[0] | (static_cast<uint32_t>(p[1]) << 8);
+    // Move the field's top bit to bit 31, then shift back with the sign.
+    return static_cast<int32_t>(word << (22 - bit % 8)) >> 22;
+  }
+
+  // Sample index (0 to size_ + 31) to its 16-bit value.
+  inline int32_t ReadBlockFloat(int32_t index) const {
+    const uint32_t i = static_cast<uint32_t>(index);
+    const uint8_t* block = block_float_data(i / kBlockFloatSize);
+    return BlockFloatMantissa(block, (i % kBlockFloatSize) * 10) *
+        (1 << block[0]);
+  }
+
+  // The sample to record: while a crossfade is pending (see WriteFade()),
+  // faded from the saved tail of the old recording into |sample|.
+  inline float CrossfadeTail(float sample) {
+    if (crossfade_counter_) {
+      --crossfade_counter_;
+      float tail_sample = tail_[kCrossFadeSize - crossfade_counter_];
+      float gain = crossfade_counter_ * (1.0f / float(kCrossFadeSize));
+      sample += (tail_sample / 32768.0f - sample) * gain;
+    }
+    return sample;
+  }
+
+  void DecodeBlock(int32_t block, int16_t* s) const {
+    for (int32_t i = 0; i < kBlockFloatSize; ++i) {
+      s[i] = stmlib::Clip16(ReadBlockFloat(block * kBlockFloatSize + i));
+    }
+  }
+
+  void EncodeBlock(int32_t block, const int16_t* s) {
+    int32_t peak = 0;
+    for (int32_t i = 0; i < kBlockFloatSize; ++i) {
+      const int32_t x = s[i];
+      peak = std::max(peak, x < 0 ? -x : x);
+    }
+    // Smallest shift that keeps the loudest sample, rounded, within 10 bits.
+    int32_t shift = 0;
+    while (((peak + ((1 << shift) >> 1)) >> shift) > 511) {
+      ++shift;
+    }
+    const int32_t half = (1 << shift) >> 1;
+    uint8_t* data = block_float_data(block);
+    uint8_t* p = data + 1;
+    uint32_t bits = 0;
+    int32_t num_bits = 0;
+    data[0] = shift;
+    for (int32_t i = 0; i < kBlockFloatSize; ++i) {
+      int32_t mantissa = (s[i] + half) >> shift;
+      CONSTRAIN(mantissa, -512, 511);
+      bits |= static_cast<uint32_t>(mantissa & 0x3ff) << num_bits;
+      num_bits += 10;
+      while (num_bits >= 8) {
+        *p++ = bits;
+        bits >>= 8;
+        num_bits -= 8;
+      }
+    }
+    if (block == 0) {
+      std::copy(data, data + kBlockFloatBytes,
+                block_float_data(size_ / kBlockFloatSize));
+    }
+  }
+
+  // Encodes whole blocks. A write that starts or ends inside a block keeps
+  // the block's other samples (the processor always writes 32 samples from
+  // a block start, so it never needs to). Not inlined, so the 64-byte block
+  // is off the stack again while the looper reads (only ~1.4 KB is free).
+  __attribute__((noinline))
+  void WriteBlockFloat(const float* in, int32_t size, int32_t stride) {
+    while (size > 0) {
+      const int32_t block = write_head_ / kBlockFloatSize;
+      const int32_t start = write_head_ % kBlockFloatSize;
+      const int32_t n = std::min(size, kBlockFloatSize - start);
+      int16_t s[kBlockFloatSize];
+      if (n != kBlockFloatSize) {
+        DecodeBlock(block, s);
+      }
+      for (int32_t i = start; i < start + n; ++i) {
+        const float sample = CrossfadeTail(*in);
+        s[i] = stmlib::Clip16(static_cast<int32_t>(sample * 32768.0f));
+        in += stride;
+      }
+      EncodeBlock(block, s);
+      write_head_ += n;
+      if (write_head_ >= size_) {
+        write_head_ = 0;
+      }
+      size -= n;
+    }
+  }
+
   int16_t* s16_;
   int8_t* s8_;
   

@@ -52,6 +52,8 @@ void GranularProcessor::Init(
   
   num_channels_ = 2;
   low_fidelity_ = false;
+  block_float_ = false;
+  block_float_active_ = false;
   bypass_ = false;
   
   src_down_.Init();
@@ -63,10 +65,12 @@ void GranularProcessor::Init(
   reset_buffers_ = true;
   dry_wet_ = 0.0f;
   reverb_decay_ = 0.5f;
+  shimmer_shifter_.set_feed(SHIMMER_FEED_INPUT);
 
   delay_clock_phase_ = 0.0f;
-  delay_clock_last_restarts_ = 0;
   delay_clock_ticks_ = 0;
+  ping_pong_ = false;
+  ping_pong_fade_ = 0;
 }
 
 // Below this period (in seconds) the delay clock stops ticking: faster
@@ -82,13 +86,11 @@ void GranularProcessor::UpdateDelayClock(size_t size) {
   // |size| and the looper's times are both at the processing sample rate,
   // which is halved in the low-fidelity (8-bit) qualities.
   const float min_period = kDelayClockMinPeriod * sample_rate();
-  const uint32_t restarts = looper_.num_loop_restarts();
   delay_clock_phase_ += static_cast<float>(size);
 
   if (parameters_.freeze) {
     // Frozen: tick on every loop restart, unless the loop is too short.
-    if (restarts != delay_clock_last_restarts_) {
-      delay_clock_last_restarts_ = restarts;
+    if (looper_.loop_restarted()) {
       if (delay_clock_phase_ >= min_period) {
         ++delay_clock_ticks_;
       }
@@ -96,7 +98,6 @@ void GranularProcessor::UpdateDelayClock(size_t size) {
     }
   } else {
     // Running: tick once per delay time actually heard.
-    delay_clock_last_restarts_ = restarts;
     const float period = looper_.current_delay();
     if (period < min_period) {
       delay_clock_phase_ = 0.0f;
@@ -121,7 +122,9 @@ void GranularProcessor::ResetFilters() {
 void GranularProcessor::ProcessGranular(
     FloatFrame* input,
     FloatFrame* output,
-    size_t size) {
+    size_t size,
+    float ping_pong_from,
+    float ping_pong_to) {
   // At the exception of the spectral mode, all modes require the incoming
   // audio signal to be written to the recording buffer.
   if (playback_mode_ != PLAYBACK_MODE_SPECTRAL &&
@@ -130,7 +133,9 @@ void GranularProcessor::ProcessGranular(
     const bool play = !parameters_.freeze ||
       playback_mode_ == PLAYBACK_MODE_OLIVERB;
     for (int32_t i = 0; i < num_channels_; ++i) {
-      if (resolution() == 8) {
+      if (block_float_active_) {
+        buffer_bf_[i].WriteFade(&input_samples[i], size, 2, play);
+      } else if (resolution() == 8) {
         buffer_8_[i].WriteFade(&input_samples[i], size, 2, play);
       } else {
         buffer_16_[i].WriteFade(&input_samples[i], size, 2, play);
@@ -176,10 +181,15 @@ void GranularProcessor::ProcessGranular(
       break;
 
     case PLAYBACK_MODE_LOOPING_DELAY:
-      if (resolution() == 8) {
-        looper_.Play(buffer_8_, parameters_, &output[0].l, size);
+      if (block_float_active_) {
+        looper_.Play(buffer_bf_, parameters_, ping_pong_from, ping_pong_to,
+                     &output[0].l, size);
+      } else if (resolution() == 8) {
+        looper_.Play(buffer_8_, parameters_, ping_pong_from, ping_pong_to,
+                     &output[0].l, size);
       } else {
-        looper_.Play(buffer_16_, parameters_, &output[0].l, size);
+        looper_.Play(buffer_16_, parameters_, ping_pong_from, ping_pong_to,
+                     &output[0].l, size);
       }
       UpdateDelayClock(size);
       break;
@@ -346,16 +356,47 @@ void GranularProcessor::Process(
     in_[i].r = static_cast<float>(input[i].r) / 32768.0f;
   }
 
-  if (num_channels_ == 1) {
-    for (size_t i = 0; i < size; ++i) {
-      float xfade = 0.5f;
-      // in mono delay modes, stereo spread controls input crossfade
-      if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY ||
-          playback_mode_ == PLAYBACK_MODE_STRETCH)
-        xfade = parameters_.stereo_spread;
+  // Monsoon: how much of the Looping delay ping-pong is on, at the start and
+  // the end of this block: it fades in and out over kPingPongFadeBlocks.
+  const bool looping_delay = playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY;
+  const float ping_pong_from =
+      static_cast<float>(ping_pong_fade_) / kPingPongFadeBlocks;
+  if (looping_delay) {
+    if (ping_pong_ && ping_pong_fade_ < kPingPongFadeBlocks) {
+      ++ping_pong_fade_;
+    } else if (!ping_pong_ && ping_pong_fade_ > 0) {
+      --ping_pong_fade_;
+    }
+  }
+  const float ping_pong_to =
+      static_cast<float>(ping_pong_fade_) / kPingPongFadeBlocks;
+  const bool ping_pong = looping_delay &&
+      (ping_pong_from > 0.0f || ping_pong_to > 0.0f);
+  const float ping_pong_increment =
+      (ping_pong_to - ping_pong_from) / static_cast<float>(size);
 
+  if (num_channels_ == 1) {
+    // In mono Stretch, stereo spread controls input crossfade. Monsoon: in
+    // Looping delay STER sets the smear (see below): the inputs are mixed.
+    const float xfade = playback_mode_ == PLAYBACK_MODE_STRETCH
+        ? parameters_.stereo_spread
+        : 0.5f;
+    for (size_t i = 0; i < size; ++i) {
       in_[i].l = in_[i].l * (1.0f - xfade) + in_[i].r * xfade;
       in_[i].r = in_[i].l;
+    }
+  } else if (ping_pong) {
+    // Monsoon: stereo ping-pong (see LoopingSamplePlayer::Play()). The
+    // feedback is crossed below, and the new input is mixed to mono and sent
+    // into the right channel only, so that a sound in the middle (such as
+    // the left input alone, copied to the right one when nothing is plugged
+    // into it) changes sides too. The dry signal is left as it is.
+    float amount = ping_pong_from;
+    for (size_t i = 0; i < size; ++i) {
+      amount += ping_pong_increment;
+      const float mono = 0.5f * (in_[i].l + in_[i].r);
+      in_[i].r += amount * (mono - in_[i].r);
+      in_[i].l -= amount * in_[i].l;
     }
   }
   
@@ -371,6 +412,46 @@ void GranularProcessor::Process(
     fb_filter_[1].set(fb_filter_[0]);
     fb_filter_[0].Process<FILTER_MODE_HIGH_PASS>(&fb_[0].l, &fb_[0].l, size, 2);
     fb_filter_[1].Process<FILTER_MODE_HIGH_PASS>(&fb_[0].r, &fb_[0].r, size, 2);
+    if (looping_delay && num_channels_ == 1) {
+      // Monsoon: mono Looping delay records the left channel only, and its
+      // two outputs play that recording at two times. Both are fed back, at
+      // half level each: every repeat comes back at both times, so with two
+      // different times the repeats grow into a denser pattern. Two close
+      // times would only comb-filter each other, more on every repeat (and
+      // the smear differs between the channels), so the right output's
+      // share fades out as the times come closer than kMonoTapsApart: with
+      // the same time on both sides this is the mono delay of Clouds.
+      // Ping-pong feeds back only the left output (see
+      // LoopingSamplePlayer::Play()).
+      float apart = fabsf(looper_.current_delay() - looper_.current_delay_r())
+          / (kMonoTapsApart * sample_rate());
+      if (apart > 1.0f) {
+        apart = 1.0f;
+      }
+      if (apart > 0.0f && (ping_pong_from < 1.0f || ping_pong_to < 1.0f)) {
+        float amount = ping_pong_from;
+        for (size_t i = 0; i < size; ++i) {
+          amount += ping_pong_increment;
+          fb_[i].l += 0.5f * apart * (1.0f - amount) * (fb_[i].r - fb_[i].l);
+        }
+      }
+    } else if (ping_pong && ping_pong_from == 1.0f && ping_pong_to == 1.0f) {
+      // Monsoon: stereo ping-pong, the feedback crossed: what was heard on
+      // the left is recorded on the right, and the other way round.
+      for (size_t i = 0; i < size; ++i) {
+        const float l = fb_[i].l;
+        fb_[i].l = fb_[i].r;
+        fb_[i].r = l;
+      }
+    } else if (ping_pong) {
+      float amount = ping_pong_from;
+      for (size_t i = 0; i < size; ++i) {
+        amount += ping_pong_increment;
+        const float l = fb_[i].l;
+        fb_[i].l += amount * (fb_[i].r - l);
+        fb_[i].r += amount * (l - fb_[i].r);
+      }
+    }
     float fb_gain = feedback * (2.0f - feedback) * (1.0f - freeze_lp_);
     for (size_t i = 0; i < size; ++i) {
       in_[i].l += fb_gain * (
@@ -383,10 +464,11 @@ void GranularProcessor::Process(
   if (low_fidelity_) {
     size_t downsampled_size = size / kDownsamplingFactor;
     src_down_.Process(in_, in_downsampled_,size);
-    ProcessGranular(in_downsampled_, out_downsampled_, downsampled_size);
+    ProcessGranular(in_downsampled_, out_downsampled_, downsampled_size,
+                    ping_pong_from, ping_pong_to);
     src_up_.Process(out_downsampled_, out_, downsampled_size);
   } else {
-    ProcessGranular(in_, out_, size);
+    ProcessGranular(in_, out_, size, ping_pong_from, ping_pong_to);
   }
   
   // Diffusion and pitch-shifting post-processings.
@@ -394,27 +476,13 @@ void GranularProcessor::Process(
       playback_mode_ != PLAYBACK_MODE_OLIVERB &&
       playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
     float texture = parameters_.texture;
+    // Monsoon: in Looping delay DENSITY is the right channel's delay time,
+    // and STER sets the smear.
     float diffusion = playback_mode_ == PLAYBACK_MODE_GRANULAR 
         ? texture > 0.75f ? (texture - 0.75f) * 4.0f : 0.0f
-        : parameters_.density;
+        : looping_delay ? parameters_.stereo_spread : parameters_.density;
     diffuser_.set_amount(diffusion);
     diffuser_.Process(out_, size);
-  }
-
-  // Monsoon: in Looping delay the pitch shifter no longer processes the echoes
-  // (which shifted every repeat again, so they climbed). It now feeds the
-  // reverb instead ("delay into input shimmer"): the echoes and the feedback
-  // stay at their pitch, and the octave is heard in the reverb tail, set by
-  // RVB. See shimmer_shifter.h: a filtered grain cloud that goes through the
-  // reverb's input diffusers, with TUNE changes crossfaded. While
-  // frozen and not synced TUNE changes the loop's playback speed instead, so
-  // the shimmer fades out.
-  const bool shimmer = playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY;
-  if (shimmer) {
-    const bool tune_sets_loop_speed =
-        parameters_.freeze && !looper_.synchronized();
-    shimmer_shifter_.SetPitch(
-        tune_sets_loop_speed ? 0.0f : parameters_.pitch, size);
   }
 
   // Apply filters.
@@ -474,31 +542,40 @@ void GranularProcessor::Process(
     // decay follows RVB as in Clouds. Slew-limited so that unfreezing with
     // SIZE moved doesn't step the tank's feedback gain.
     float decay = reverb_amount;
-    if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY) {
+    if (looping_delay) {
       if (!parameters_.freeze) {
-        const float max_step = kReverbDecaySlew * static_cast<float>(size);
-        float step = parameters_.size - reverb_decay_;
-        CONSTRAIN(step, -max_step, max_step);
-        reverb_decay_ += step;
+        SLEW(reverb_decay_, parameters_.size,
+             kReverbDecaySlew * static_cast<float>(size));
       }
       decay = reverb_decay_;
     }
 
     reverb_.set_amount(reverb_amount * 0.54f);
     reverb_.set_diffusion(0.7f);
-    reverb_.set_time(0.35f + 0.63f * decay);
+    const float reverb_time = 0.35f + 0.63f * decay;
+    reverb_.set_time(reverb_time);
     reverb_.set_input_gain(0.2f);
     reverb_.set_lp(0.6f + 0.37f * feedback);
 
-    if (shimmer && shimmer_shifter_.active()) {
+    if (looping_delay) {
+      // Monsoon: in Looping delay the pitch shifter no longer shifts the
+      // echoes (which climbed on every repeat): it is a shimmer in the
+      // reverb, fed by the reverb's input or by its tail (see
+      // shimmer_shifter.h), so the echoes and the feedback stay at their
+      // pitch. Between two TUNE steps it crossfades them as the knob turns
+      // (shimmer_pitch, shimmer_blend). While frozen and not synced TUNE
+      // changes the loop's playback speed instead, so the shimmer fades out.
+      const bool tune_sets_loop_speed =
+          parameters_.freeze && !looper_.synchronized();
+      if (tune_sets_loop_speed) {
+        shimmer_shifter_.SetPitch(0.0f, 0.0f, size);
+      } else {
+        shimmer_shifter_.SetPitch(
+            parameters_.shimmer_pitch, parameters_.shimmer_blend, size);
+      }
+      shimmer_shifter_.set_reverb_time(reverb_time);
       reverb_.Process(out_, &shimmer_shifter_, size);
     } else {
-      if (shimmer) {
-        // Keeps the shifter's delay line filled, so it starts cleanly.
-        for (size_t i = 0; i < size; ++i) {
-          shimmer_shifter_.Write(0.5f * (out_[i].l + out_[i].r));
-        }
-      }
       reverb_.Process(out_, size);
     }
   }
@@ -512,12 +589,14 @@ void GranularProcessor::Process(
 }
 
 void GranularProcessor::PreparePersistentData() {
-  persistent_state_.write_head[0] = low_fidelity_ ?
-      buffer_8_[0].head() : buffer_16_[0].head();
-  persistent_state_.write_head[1] = low_fidelity_ ?
-      buffer_8_[1].head() : buffer_16_[1].head();
+  for (int32_t i = 0; i < 2; ++i) {
+    persistent_state_.write_head[i] = block_float_active_
+        ? buffer_bf_[i].head()
+        : low_fidelity_ ? buffer_8_[i].head() : buffer_16_[i].head();
+  }
   persistent_state_.quality = quality();
   persistent_state_.spectral = playback_mode() == PLAYBACK_MODE_SPECTRAL;
+  persistent_state_.block_float = block_float_active_;
 }
 
 void GranularProcessor::GetPersistentData(
@@ -569,6 +648,15 @@ bool GranularProcessor::LoadPersistentData(const uint32_t* data) {
             ? PLAYBACK_MODE_SPECTRAL
             : PLAYBACK_MODE_GRANULAR);
       }
+      // Monsoon: with quality 1, only Looping delay reads block floating
+      // point, and only the other modes read 16-bit mono.
+      if (persistent_state_.quality == 1) {
+        if (persistent_state_.block_float) {
+          set_playback_mode(PLAYBACK_MODE_LOOPING_DELAY);
+        } else if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY) {
+          set_playback_mode(PLAYBACK_MODE_GRANULAR);
+        }
+      }
       set_quality(persistent_state_.quality);
 
       // We can force a switch to this mode, and once everything has been
@@ -580,12 +668,14 @@ bool GranularProcessor::LoadPersistentData(const uint32_t* data) {
   }
   
   // We can finally reset the position of the write heads.
-  if (low_fidelity_) {
-    buffer_8_[0].Resync(persistent_state_.write_head[0]);
-    buffer_8_[1].Resync(persistent_state_.write_head[1]);
-  } else {
-    buffer_16_[0].Resync(persistent_state_.write_head[0]);
-    buffer_16_[1].Resync(persistent_state_.write_head[1]);
+  for (int32_t i = 0; i < 2; ++i) {
+    if (block_float_active_) {
+      buffer_bf_[i].Resync(persistent_state_.write_head[i]);
+    } else if (low_fidelity_) {
+      buffer_8_[i].Resync(persistent_state_.write_head[i]);
+    } else {
+      buffer_16_[i].Resync(persistent_state_.write_head[i]);
+    }
   }
   parameters_.freeze = true;
   silence_ = false;
@@ -594,7 +684,12 @@ bool GranularProcessor::LoadPersistentData(const uint32_t* data) {
 
 void GranularProcessor::Prepare() {
   bool playback_mode_changed = previous_playback_mode_ != playback_mode_;
-  bool benign_change = previous_playback_mode_ != PLAYBACK_MODE_SPECTRAL
+  // Monsoon: entering or leaving Looping delay with quality 1 changes the
+  // buffer format, so the recording cannot be kept.
+  bool block_float =
+      block_float_ && playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY;
+  bool benign_change = block_float == block_float_active_
+    && previous_playback_mode_ != PLAYBACK_MODE_SPECTRAL
     && playback_mode_ != PLAYBACK_MODE_SPECTRAL
     && playback_mode_ != PLAYBACK_MODE_RESONESTOR
     && previous_playback_mode_ != PLAYBACK_MODE_RESONESTOR
@@ -637,6 +732,7 @@ void GranularProcessor::Prepare() {
       workspace = static_cast<uint8_t*>(buffer[0]) + buffer_size[0];
     }
     float sr = sample_rate();
+    block_float_active_ = block_float;
 
     BufferAllocator allocator(workspace, workspace_size);
     diffuser_.Init(allocator.Allocate<float>(2048));
@@ -671,7 +767,9 @@ void GranularProcessor::Prepare() {
       resonestor_.Init(buf);
     } else {
       for (int32_t i = 0; i < num_channels_; ++i) {
-        if (resolution() == 8) {
+        if (block_float_active_) {
+          buffer_bf_[i].Init(buffer[i], buffer_size[i], tail_buffer_[i]);
+        } else if (resolution() == 8) {
           buffer_8_[i].Init(
               buffer[i],
               (buffer_size[i]),
@@ -687,7 +785,7 @@ void GranularProcessor::Prepare() {
           (low_fidelity_ ? 20 : 16) >> 4;
       player_.Init(num_channels_, num_grains);
       ws_player_.Init(&correlator_, num_channels_);
-      looper_.Init(num_channels_);
+      looper_.Init(num_channels_, sr);
     }
     reset_buffers_ = false;
     previous_playback_mode_ = playback_mode_;

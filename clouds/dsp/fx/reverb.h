@@ -46,49 +46,33 @@ class Reverb {
     engine_.SetLFOFrequency(LFO_2, 0.3f / 32000.0f);
     lp_ = 0.7f;
     diffusion_ = 0.625f;
+    tail_ = 0.0f;
   }
 
   void Process(FloatFrame* in_out, size_t size) {
     ProcessInternal<false, NoFeed>(in_out, NULL, size);
   }
 
-  // Monsoon shimmer: for each frame of |in_out|, feed->Tick(frame,
-  // &direct_gain, &shifted) is called first. The reverb's input is then
-  // (l + r) * direct_gain + shifted, which goes through the input diffusers
-  // as usual. The dry signal the reverb is mixed with is still |in_out|. Per
-  // sample, so no block buffers are needed (RAM and stack are nearly full).
+  // Monsoon shimmer: for each frame of |in_out|, feed->Tick(frame, tail,
+  // &direct_gain, &shifted) is called first, |tail| being the reverb's own
+  // output (l + r, before mixing) for the previous frame. The reverb's input
+  // is then (l + r) * direct_gain + shifted, which goes through the input
+  // diffusers as usual. The dry signal the reverb is mixed with is still
+  // |in_out|. Per sample, so no block buffers are needed (RAM and stack are
+  // nearly full).
   template<typename Feed>
   void Process(FloatFrame* in_out, Feed* feed, size_t size) {
     ProcessInternal<true, Feed>(in_out, feed, size);
   }
 
-  inline void set_amount(float amount) {
-    amount_ = amount;
-  }
-
-  inline void set_input_gain(float input_gain) {
-    input_gain_ = input_gain;
-  }
-
-  inline void set_time(float reverb_time) {
-    reverb_time_ = reverb_time;
-  }
-
-  inline void set_diffusion(float diffusion) {
-    diffusion_ = diffusion;
-  }
-
-  inline void set_lp(float lp) {
-    lp_ = lp;
-  }
-
  private:
   struct NoFeed {
-    inline void Tick(const FloatFrame& in, float* g, float* shifted) { }
+    inline void Tick(const FloatFrame& in, float t, float* g, float* s) { }
   };
 
   // With shimmer false this is the original Clouds reverb, operation for
-  // operation.
+  // operation, plus keeping its last output (tail_), so the shimmer never
+  // starts from a stale one.
   template<bool shimmer, typename Feed>
   void ProcessInternal(FloatFrame* in_out, Feed* feed, size_t size) {
     // This is the Griesinger topology described in the Dattorro paper
@@ -125,6 +109,7 @@ class Reverb {
 
     float lp_1 = lp_decay_1_;
     float lp_2 = lp_decay_2_;
+    float tail = tail_;
 
     while (size--) {
       float wet;
@@ -138,7 +123,7 @@ class Reverb {
       if (shimmer) {
         float direct_gain;
         float shifted;
-        feed->Tick(*in_out, &direct_gain, &shifted);
+        feed->Tick(*in_out, tail, &direct_gain, &shifted);
         c.Read(in_out->l + in_out->r, gain * direct_gain);
         c.Read(shifted, gain);
       } else {
@@ -166,6 +151,7 @@ class Reverb {
       c.WriteAllPass(dap1b, -kap);
       c.Write(del1, 2.0f);
       c.Write(wet, 0.0f);
+      tail = wet;
 
       in_out->l += (wet - in_out->l) * amount;
 
@@ -179,6 +165,7 @@ class Reverb {
       c.WriteAllPass(dap2b, kap);
       c.Write(del2, 2.0f);
       c.Write(wet, 0.0f);
+      tail += wet;
 
       in_out->r += (wet - in_out->r) * amount;
 
@@ -187,8 +174,31 @@ class Reverb {
 
     lp_decay_1_ = lp_1;
     lp_decay_2_ = lp_2;
+    tail_ = tail;
   }
 
+ public:
+  inline void set_amount(float amount) {
+    amount_ = amount;
+  }
+
+  inline void set_input_gain(float input_gain) {
+    input_gain_ = input_gain;
+  }
+
+  inline void set_time(float reverb_time) {
+    reverb_time_ = reverb_time;
+  }
+
+  inline void set_diffusion(float diffusion) {
+    diffusion_ = diffusion;
+  }
+
+  inline void set_lp(float lp) {
+    lp_ = lp;
+  }
+
+ private:
   typedef FxEngine<16384, FORMAT_12_BIT> E;
   E engine_;
 
@@ -200,6 +210,7 @@ class Reverb {
 
   float lp_decay_1_;
   float lp_decay_2_;
+  float tail_;  // Monsoon: output (l + r) of the last frame, for the shimmer
 
   DISALLOW_COPY_AND_ASSIGN(Reverb);
 };

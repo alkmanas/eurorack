@@ -50,6 +50,8 @@ enum UiMode {
   UI_MODE_CALIBRATION_2,
   UI_MODE_SAVING,
   UI_MODE_SPLASH,
+  UI_MODE_SHIMMER,  // Monsoon: shows the shimmer type just picked
+  UI_MODE_PING_PONG,  // Monsoon: shows the ping-pong just switched
   UI_MODE_LAST
 };
 
@@ -95,7 +97,6 @@ class Ui {
  private:
   void OnSwitchPressed(const stmlib::Event& e);
   void OnSwitchReleased(const stmlib::Event& e);
-  void OnSecretHandshake();
   
   void CalibrateC1();
   void CalibrateC3();
@@ -120,12 +121,15 @@ class Ui {
   Meter* meter_;
   
   uint8_t load_save_location_;
-  uint16_t ignore_releases_;
-
-  // Delay clock LED: last tick seen from the processor, and how many more
-  // milliseconds the Freeze LED stays inverted.
-  uint32_t delay_clock_ticks_;
+  // Delay clock LED: how many more milliseconds the Freeze LED stays
+  // inverted.
   uint8_t delay_flash_remaining_;
+  // Monsoon: Mode and Write (as bits, 1 << SwitchIndex) held for a gesture
+  // of their own: the double press, or Write held at power-up for the
+  // calibration. Poll() keeps them quiet until they are let go.
+  volatile uint8_t held_for_gesture_;
+  // Delay clock LED: the last tick seen from the processor.
+  uint16_t delay_clock_ticks_;
 
   DISALLOW_COPY_AND_ASSIGN(Ui);
 };

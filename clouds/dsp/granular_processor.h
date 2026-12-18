@@ -50,6 +50,14 @@ namespace clouds {
 
 const int32_t kDownsamplingFactor = 2;
 
+// Monsoon: switching the Looping delay ping-pong on or off fades it in or
+// out over this many blocks (1 ms each).
+const uint8_t kPingPongFadeBlocks = 32;
+
+// Monsoon: in mono Looping delay, how far apart (in seconds) the two delay
+// times must be for both to be fully fed back (see Process()).
+const float kMonoTapsApart = 0.05f;
+
 enum PlaybackMode {
   PLAYBACK_MODE_GRANULAR,
   PLAYBACK_MODE_STRETCH,
@@ -65,6 +73,7 @@ struct PersistentState {
   int32_t write_head[2];
   uint8_t quality;
   uint8_t spectral;
+  uint8_t block_float;  // Monsoon: was padding, so older saves give 0
 };
 
 // Data block as saved in one of the 4 sample memories.
@@ -123,18 +132,43 @@ class GranularProcessor {
     return bypass_;
   }
   
+  // Monsoon: where the Looping delay shimmer takes its signal from.
+  inline void set_shimmer_feed(ShimmerFeed feed) {
+    shimmer_shifter_.set_feed(feed);
+  }
+  inline ShimmerFeed shimmer_feed() const {
+    return shimmer_shifter_.feed();
+  }
+
+  // Monsoon: Looping delay ping-pong, switched by the Write button.
+  inline void set_ping_pong(bool ping_pong) {
+    ping_pong_ = ping_pong;
+  }
+  inline bool ping_pong() const {
+    return ping_pong_;
+  }
+
   inline void set_playback_mode(PlaybackMode playback_mode) {
     playback_mode_ = playback_mode;
+    if (block_float_) {
+      set_quality(1);  // Monsoon: its number of channels depends on the mode
+    }
   }
   
   inline PlaybackMode playback_mode() const { return playback_mode_; }
 
   // Increments once per delay time in Looping delay mode (once per loop when
   // frozen). Written by the audio interrupt, read by the UI to flash LED 1.
-  inline uint32_t delay_clock_ticks() const { return delay_clock_ticks_; }
+  inline uint16_t delay_clock_ticks() const { return delay_clock_ticks_; }
 
+  // Monsoon: quality 1 (the second LED) is 16-bit mono, except in Looping
+  // delay, where it is stereo with the recording stored as 10-bit block
+  // floating point: 1.6 s of delay instead of 1.0 s.
   inline void set_quality(int32_t quality) {
-    set_num_channels(quality & 1 ? 1 : 2);
+    reset_buffers_ = reset_buffers_ || block_float_ != (quality == 1);
+    block_float_ = quality == 1;
+    set_num_channels(quality == 3 || (quality == 1 &&
+        playback_mode_ != PLAYBACK_MODE_LOOPING_DELAY) ? 1 : 2);
     set_low_fidelity(quality >> 1 ? true : false);
   }
   
@@ -149,6 +183,9 @@ class GranularProcessor {
   }
   
   inline int32_t quality() const {
+    if (block_float_) {
+      return 1;
+    }
     int32_t quality = 0;
     if (num_channels_ == 1) quality |= 1;
     if (low_fidelity_) quality |= 2;
@@ -170,26 +207,39 @@ class GranularProcessor {
   }
      
   void ResetFilters();
-  void ProcessGranular(FloatFrame* input, FloatFrame* output, size_t size);
+  void ProcessGranular(
+      FloatFrame* input,
+      FloatFrame* output,
+      size_t size,
+      float ping_pong_from,
+      float ping_pong_to);
   void UpdateDelayClock(size_t size);
 
   PlaybackMode playback_mode_;
   PlaybackMode previous_playback_mode_;
+  // Monsoon: ping-pong on (see set_ping_pong()), and how far it has faded
+  // in, from 0 to kPingPongFadeBlocks.
+  bool ping_pong_;
+  uint8_t ping_pong_fade_;
   int32_t num_channels_;
   bool low_fidelity_;
+  // Monsoon: quality 1 is selected, and the buffers hold block floating
+  // point (quality 1 in Looping delay; set by Prepare() with the buffers).
+  bool block_float_;
+  bool block_float_active_;
   
   bool silence_;
   bool bypass_;
   bool reset_buffers_;
+  // Delay clock for the LED (see delay_clock_ticks()). 16 bits are enough to
+  // see that it moved, and they fit in the padding here.
+  volatile uint16_t delay_clock_ticks_;
   float freeze_lp_;
   float dry_wet_;
   // Monsoon: reverb decay set by SIZE in Looping delay (see Process()).
   float reverb_decay_;
 
-  // Delay clock for the LED (see delay_clock_ticks()).
   float delay_clock_phase_;
-  uint32_t delay_clock_last_restarts_;
-  volatile uint32_t delay_clock_ticks_;
 
   void* buffer_[2];
   size_t buffer_size_[2];
@@ -212,6 +262,7 @@ class GranularProcessor {
   
   AudioBuffer<RESOLUTION_8_BIT_MU_LAW> buffer_8_[2];
   AudioBuffer<RESOLUTION_16_BIT> buffer_16_[2];
+  AudioBuffer<RESOLUTION_10_BIT_BLOCK_FLOAT> buffer_bf_[2];
   
   FloatFrame in_[kMaxBlockSize];
   FloatFrame in_downsampled_[kMaxBlockSize / kDownsamplingFactor];

@@ -46,6 +46,8 @@ void Settings::Init() {
     }
     data_.state.quality = 0;
     data_.state.playback_mode = PLAYBACK_MODE_GRANULAR;
+    data_.state.shimmer_feed = 0;
+    data_.state.ping_pong = 0;
     freshly_baked_ = true;
     Save();
   }

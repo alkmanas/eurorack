@@ -62,6 +62,13 @@ struct Parameters {
     float phase_randomization;
     float warp;
   } spectral;
+
+  // Monsoon: TUNE for the Looping delay shimmer, which moves between steps as
+  // the knob turns: |shimmer_blend| (0 to 1) of the way from |shimmer_pitch|
+  // (semitones, V/OCT included) to 12 semitones above it. Last, so that
+  // positional initializers leave them at 0.
+  float shimmer_pitch;
+  float shimmer_blend;
 };
 
 }  // namespace clouds

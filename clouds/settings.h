@@ -44,7 +44,8 @@ struct CalibrationData {
 struct State {
   uint8_t quality;
   uint8_t playback_mode;
-  uint8_t padding;
+  uint8_t shimmer_feed;  // Monsoon: was padding, so older settings give 0
+  uint8_t ping_pong;  // Monsoon: was padding in SettingsData (bit 0 only)
 };
 
 struct SettingsData {
@@ -52,6 +53,10 @@ struct SettingsData {
   State state;  // 8 bytes
   uint8_t padding[8];
 };
+
+// Monsoon: State grew into SettingsData's padding. Its size must not change,
+// or the stored settings (with the calibration) would no longer load.
+STATIC_ASSERT(sizeof(SettingsData) == 72, settings_data_size);
 
 class PersistentBlock;
 

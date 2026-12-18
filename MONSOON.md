@@ -38,8 +38,10 @@ make switch V=parasites    # checks out the branch, moves the submodules, cleans
 Use this rather than a plain `git checkout`, because each branch pins a different
 `stmlib` commit.
 
-Remotes: `boourns` (the Monsoon fork) and `mutable` (upstream Mutable
-Instruments). Nothing is configured to push anywhere.
+Remotes: `boourns` (the Monsoon fork), `mutable` (upstream Mutable
+Instruments) and `alkmanas` (your fork, where `monsoon-parasites` is pushed).
+`monsoon-parasites` still tracks `boourns/parasites`, so `git status` counts
+commits against that.
 
 ### Where the Monsoon-specific code is
 
@@ -51,6 +53,82 @@ Tom Burns' commits on each branch change the same handful of files:
 - `clouds/settings.h`, `settings.cc`: blend settings no longer stored
 
 See them with `git log --author=Burns -- clouds`.
+
+### Additions on `monsoon-parasites`
+
+- TUNE gives only -24, -12, 0, +12, +24 semitones (`clouds/tune_quantizer.h`).
+- Looping delay: the Freeze LED blinks once per delay time; SIZE sets the
+  reverb decay; TUNE drives a shimmer in the reverb instead of shifting the
+  echoes (`clouds/dsp/fx/shimmer_shifter.h`). There TUNE is not stepped: each
+  step has a flat spot (8 % of the knob's travel), and across each zone edge
+  the shimmer moves gradually as the knob turns, fading in from 0 to +-12 and
+  crossfading the octaves between +-12 and +-24.
+- The shimmer's grains are long (about 150 to 180 ms, four overlapping in
+  each of two clouds), so the shifted notes swell rather than flutter: its
+  delay line is stored at 16 kHz to hold them. Fed back from the reverb's
+  output, each grain is detuned by up to +-3 cents. Downward shifts get a
+  low-pass after the grains against the images of the 16 kHz line.
+- Looping delay, two delay times: POSITION sets the left channel's and
+  DENSITY the right one's (each from 0 to the whole memory; with a clock,
+  each picks a multiple or division of it, from the same table). While
+  frozen they set where each side's loop starts, and SIZE the length of
+  both. STER sets the smear (the diffusion DENSITY used to set); its old job
+  there, stereo to mono echoes and swapped sides, is gone. DENSITY is
+  smoothed like POSITION in this mode (less than in the others).
+- Looping delay, Write pressed briefly: ping-pong on or off (a 32 ms fade).
+  The LEDs show it for 1.5 s: LEDs 1 and 4 green = ping-pong, LEDs 2 and 3
+  green = normal. It is saved once left alone for 1.5 s (each save writes
+  the flash). Normal: each side repeats on its own, at its own time.
+  Ping-pong: the new input is mixed to mono and sent into the right side,
+  and the feedback is crossed, so every repeat changes sides: right after
+  DENSITY's time, left after POSITION's time more, and so on. A sound in one
+  input only, with the other one silent, gives echoes 6 dB quieter there
+  (the mono mix halves it). Holding Write still opens Save, but Load can't
+  be reached from Looping delay: load in Granular or Stretch, then step to
+  Looping delay with Write in the mode menu (Granular, Stretch, Looping
+  delay), which keeps the recording. Stepping back with Mode passes the
+  Resonestor, Oliverb and Spectral modes, which clear it. Saves made on
+  LED 2 switch to Looping delay by themselves.
+- Looping delay on LED 4 (one mono memory): the inputs are mixed (STER no
+  longer picks one; a sound in one input, with the other one plugged in and
+  silent, is 6 dB quieter). Both sides play the memory at their own times, and
+  both are fed back at half level: different times fill in into a
+  multi-tap pattern rather than two separate rhythms. Closer than 50 ms the
+  right side's share of the feedback fades out (the two would only
+  comb-filter), so equal times give the mono delay of Clouds. Ping-pong
+  works too: the left side then plays at DENSITY's time plus POSITION's,
+  and only it is fed back.
+- Hold Freeze for 2.5 s to switch the shimmer type. The four LEDs show it
+  for 3 s: LED 1 green = fed by the reverb's input (each note shifted once),
+  LED 2 green = fed back from the reverb's output (each pass climbs again).
+  The choice is saved. Reverse toggles at 1 s while you hold and is undone
+  at 2.5 s.
+- Quality setting 2 (hold Mode for 1 s, then tap Mode until LED 2 is lit): in
+  Looping delay it is stereo, with the delay memory stored as 10-bit block
+  floating point (`RESOLUTION_10_BIT_BLOCK_FLOAT` in
+  `clouds/dsp/audio_buffer.h`): 1.59 s of delay, against 1.02 s for 16-bit
+  stereo and the 1.86 s of the 16-bit mono it replaces there. Noise measures
+  54-58 dB below the signal, about 50 dB after 50 repeats of high feedback.
+  The other modes keep 16-bit mono on this setting, so entering or leaving
+  Looping delay on it clears the recording. Saves made with it load back into
+  Looping delay; 16-bit mono saves from this setting load into Granular.
+- Mode and Write pressed together (`clouds/ui.cc`): the playback-mode menu
+  opens as before, and both buttons then do nothing more until they are let
+  go, however long they are held (the menu closes 3 s after the release).
+  Upstream ignored the next two releases instead: held for over a second,
+  the buttons sent other events, and the count left over swallowed the next
+  one or two Mode or Write presses. Write held at power-up (calibration) is
+  handled the same way: holding it past 2.5 s used to do the first
+  calibration step by itself.
+- Looping delay clock input (`clouds/dsp/looping_sample_player.h`): a clock
+  slower than the delay memory used to make the delay jump on every pulse
+  (upstream measured it as its period minus the memory). Now the whole period
+  is measured, up to 16 s; one longer than the memory is divided by 2, 4, ...
+  until it fits, and POSITION, DENSITY and SIZE pick multiples and divisions
+  of that.
+  Sync starts on the second pulse and ends after two periods without one (at
+  least the longest delay). The synced delay also settles on the clock period
+  now, where it used to stop up to 3 ms short.
 
 ## Toolchain
 

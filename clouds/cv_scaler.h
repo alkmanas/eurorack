@@ -51,7 +51,9 @@ class CvScaler {
   ~CvScaler() { }
   
   void Init(CalibrationData* calibration_data);
-  void Read(Parameters* parameters);
+  // |density_is_delay_time|: Monsoon, in Looping delay DENSITY sets the right
+  // channel's delay time, so it is smoothed like POSITION (the left one's).
+  void Read(Parameters* parameters, bool density_is_delay_time);
   
   void CalibrateC1() {
     cv_c1_ = adc_.float_value(ADC_V_OCT_CV);

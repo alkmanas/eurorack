@@ -86,7 +86,9 @@ void FillBuffer(Codec::Frame* input, Codec::Frame* output, size_t n) {
 #ifdef PROFILE_INTERRUPT
   TIC
 #endif  // PROFILE_INTERRUPT
-  cv_scaler.Read(processor.mutable_parameters());
+  cv_scaler.Read(
+      processor.mutable_parameters(),
+      processor.playback_mode() == PLAYBACK_MODE_LOOPING_DELAY);
   processor.Process((ShortFrame*)input, (ShortFrame*)output, n);
   meter.Process(processor.parameters().freeze ? output : input, n);
 #ifdef PROFILE_INTERRUPT

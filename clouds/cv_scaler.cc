@@ -81,10 +81,14 @@ void CvScaler::Init(CalibrationData* calibration_data) {
   fill(&previous_gate_[0], &previous_gate_[kAdcLatency], false);
 }
 
-void CvScaler::Read(Parameters* parameters) {
+void CvScaler::Read(Parameters* parameters, bool density_is_delay_time) {
 
   for (size_t i = 0; i < ADC_CHANNEL_LAST; ++i) {
     const CvTransformation& transformation = transformations_[i];
+    const float filter_coefficient =
+        density_is_delay_time && i == ADC_DENSITY_POTENTIOMETER_CV
+            ? transformations_[ADC_POSITION_POTENTIOMETER_CV].filter_coefficient
+            : transformation.filter_coefficient;
     
     float value = adc_.float_value(i);
     if (transformation.flip) {
@@ -94,7 +98,7 @@ void CvScaler::Read(Parameters* parameters) {
       value -= calibration_data_->offset[i];
     }
 
-    smoothed_adc_value_[i] += transformation.filter_coefficient * \
+    smoothed_adc_value_[i] += filter_coefficient * \
         (value - smoothed_adc_value_[i]);
   }
   
@@ -151,6 +155,16 @@ void CvScaler::Read(Parameters* parameters) {
   
   parameters->pitch += note_;
   CONSTRAIN(parameters->pitch, -48.0f, 48.0f);
+
+  // Monsoon: the Looping delay shimmer follows the knob between the steps.
+  float shimmer_pitch, shimmer_blend;
+  tune_quantizer_.Blend(
+      smoothed_adc_value_[ADC_PITCH_POTENTIOMETER],
+      &shimmer_pitch, &shimmer_blend);
+  shimmer_pitch += note_;
+  CONSTRAIN(shimmer_pitch, -48.0f, 36.0f);
+  parameters->shimmer_pitch = shimmer_pitch;
+  parameters->shimmer_blend = shimmer_blend;
   
   gate_input_.Read();
   if (gate_input_.freeze_rising_edge()) {

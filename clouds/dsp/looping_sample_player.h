@@ -53,6 +53,14 @@ const float kMultDivs[kMultDivSteps] = {
   6.0f/1.0f, 8.0f/1.0f, 12.0f/1.0f
 };
 
+// Monsoon: the slowest clock the delay follows, in seconds. A slower one
+// (or a single pulse) leaves the delay on the knob.
+const float kMaxClockPeriod = 16.0f;
+// A clock slower than the memory is divided until it fits. Dividing it less
+// again needs this much room, so that a period close to a boundary does not
+// make the delay jump back and forth with the timing jitter of the pulses.
+const float kClockFoldHysteresis = 0.98f;
+
 using namespace stmlib;
 
 class LoopingSamplePlayer {
@@ -60,97 +68,152 @@ class LoopingSamplePlayer {
   LoopingSamplePlayer() { }
   ~LoopingSamplePlayer() { }
   
-  void Init(int32_t num_channels) {
+  // |sample_rate|: the processing rate, which the counters are in.
+  void Init(int32_t num_channels, float sample_rate) {
     num_channels_ = num_channels;
     phase_ = 0.0f;
     current_delay_ = 0.0f;
+    current_delay_r_ = 0.0f;
     loop_point_ = 0.0f;
+    loop_point_r_ = 0.0f;
+    tail_start_r_ = 0.0f;
     loop_duration_ = 0.0f;
     tap_delay_ = 0;
     tap_delay_counter_ = 0;
+    tap_counting_ = false;
+    sample_rate_khz_ = static_cast<uint8_t>(sample_rate / 1000.0f);
+    clock_folds_ = 0;
     synchronized_ = false;
     tail_duration_ = 1.0f;
-    num_loop_restarts_ = 0;
+    loop_restarted_ = false;
   }
 
   inline bool synchronized() const { return synchronized_; }
 
-  // Delay time actually heard right now, in samples (glides to the target).
+  // Delay time actually heard right now on the left, in samples (glides to
+  // the target).
   inline float current_delay() const { return current_delay_; }
+  // Monsoon: the same on the right.
+  inline float current_delay_r() const { return current_delay_r_; }
 
-  // Counts every restart of the frozen loop (wraps around; compare values).
-  inline uint32_t num_loop_restarts() const { return num_loop_restarts_; }
+  // True if the frozen loop restarted during the last Play().
+  inline bool loop_restarted() const { return loop_restarted_; }
   
+  // Monsoon: two delay times, POSITION for the left channel and DENSITY for
+  // the right one (each the start of its own loop when frozen). In stereo
+  // each channel plays its own recording: the ping-pong is made by crossing
+  // the feedback (GranularProcessor::Process()). In mono (one recording) the
+  // ping-pong is made here: the left channel then plays the recording at the
+  // two times added, and only it is fed back, so the echoes alternate:
+  // right after DENSITY's time, left after POSITION's more, and so on.
+  // |ping_pong_from| and |ping_pong_to|: how much of that, at the start and
+  // the end of the block (0 to 1, a fade when they differ).
   template<Resolution resolution>
   void Play(
       const AudioBuffer<resolution>* buffer,
       const Parameters& parameters,
+      float ping_pong_from,
+      float ping_pong_to,
       float* out, size_t size) {
 
+    loop_restarted_ = false;
     int32_t max_delay = buffer->size() - kCrossfadeDuration;
-    tap_delay_counter_ += size;
-    if (tap_delay_counter_ > max_delay) {
-      tap_delay_ = 0;
-      tap_delay_counter_ = 0;
+    // Monsoon: clock sync. Upstream restarted the count whenever it passed
+    // the longest delay, so a clock slower than the memory was measured as
+    // its period minus the memory, and the delay jumped between that and the
+    // knob's value on every pulse. Now the whole period is counted, a pulse
+    // that does not end a counted period only starts one, and the sync is
+    // dropped when the clock stops: about two periods without a pulse (never
+    // sooner than before, after the longest delay).
+    if (tap_counting_) {
+      tap_delay_counter_ += size;
+      if (tap_delay_counter_ >
+          static_cast<int32_t>(kMaxClockPeriod * 1000.0f) * sample_rate_khz_) {
+        tap_counting_ = false;
+      }
+    }
+    if (synchronized_ && (!tap_counting_ ||
+        tap_delay_counter_ > std::max(max_delay, 2 * tap_delay_))) {
       synchronized_ = false;
+      tap_counting_ = false;
     }
     if (parameters.trigger) {
-      if(tap_delay_counter_ > 128) {
+      if (tap_counting_ && tap_delay_counter_ > 128) {
         synchronized_ = true;
         tap_delay_ = tap_delay_counter_;
         loop_reset_ = phase_;
         phase_ = 0.0f;
       }
+      tap_counting_ = true;
       tap_delay_counter_ = 0;
     }
 
-    if (synchronized_)
-      smoothed_tap_delay_ += 0.01f * (tap_delay_ - smoothed_tap_delay_);
-
-    float target_delay = parameters.position * parameters.position * max_delay;
+    float clock_period = 0.0f;
     if (synchronized_) {
-      int index = roundf(parameters.position *
-                         static_cast<float>(kMultDivSteps));
-      CONSTRAIN(index, 0, kMultDivSteps-1);
-      do target_delay = kMultDivs[index--] * static_cast<float>(smoothed_tap_delay_);
-      while (target_delay > max_delay && index >= 0);
+      smoothed_tap_delay_ += 0.01f * (tap_delay_ - smoothed_tap_delay_);
+      // Monsoon: the line above truncates, so rising to the period this
+      // settled up to 99 samples (3 ms) short of it: every repeat came a
+      // little early. From above it already settled exactly.
+      if (smoothed_tap_delay_ < tap_delay_) {
+        ++smoothed_tap_delay_;
+      }
+      clock_period = FoldClockPeriod(max_delay);
     }
 
-    const float swap_channels = parameters.stereo_spread;
+    const float target_delay = DelayTime(
+        parameters.position, max_delay, clock_period);
+    const float target_delay_r = DelayTime(
+        parameters.density, max_delay, clock_period);
+    const AudioBuffer<resolution>& buffer_r = buffer[num_channels_ - 1];
 
     if (!parameters.freeze) {
+      float ping_pong = ping_pong_from;
+      const float ping_pong_increment =
+          (ping_pong_to - ping_pong_from) / static_cast<float>(size);
+      const bool chain = num_channels_ == 1 &&
+          (ping_pong_from > 0.0f || ping_pong_to > 0.0f);
       while (size--) {
         float error = (target_delay - current_delay_);
         float delay = current_delay_ + 0.0005f * error;
         current_delay_ = delay;
-        int32_t delay_int = (buffer->head() - 4 - size + buffer->size()) << 12;
-        delay_int -= static_cast<int32_t>(delay * 4096.0f);
-        
-        float l = buffer[0].ReadHermite((delay_int >> 12), delay_int << 4);
-        if (num_channels_ == 1) {
-          *out++ = l;
-          *out++ = l;
-        } else if (num_channels_ == 2) {
-          float r = buffer[1].ReadHermite((delay_int >> 12), delay_int << 4);
-          *out++ = l + (r - l) * swap_channels;
-          *out++ = r + (l - r) * swap_channels;
+        current_delay_r_ += 0.0005f * (target_delay_r - current_delay_r_);
+        const int32_t head = (buffer->head() - 4 - size + buffer->size()) << 12;
+        const int32_t delay_int = head -
+            static_cast<int32_t>(delay * 4096.0f);
+        const int32_t delay_int_r = head -
+            static_cast<int32_t>(current_delay_r_ * 4096.0f);
+
+        float l;
+        if (chain) {
+          ping_pong += ping_pong_increment;
+          float chained = delay + current_delay_r_;
+          if (chained > max_delay) {
+            chained = max_delay;
+          }
+          const int32_t chained_int = head -
+              static_cast<int32_t>(chained * 4096.0f);
+          l = buffer[0].ReadHermite((chained_int >> 12), chained_int << 4);
+          if (ping_pong < 1.0f) {
+            const float unchained = buffer[0].ReadHermite(
+                (delay_int >> 12), delay_int << 4);
+            l = unchained + ping_pong * (l - unchained);
+          }
+        } else {
+          l = buffer[0].ReadHermite((delay_int >> 12), delay_int << 4);
         }
+        *out++ = l;
+        *out++ = buffer_r.ReadHermite((delay_int_r >> 12), delay_int_r << 4);
       }
       phase_ = 0.0f;
     } else {
-      float loop_point = parameters.position * max_delay * 15.0f / 16.0f;
-      loop_point += kCrossfadeDuration;
-      float d = parameters.size;
-      float loop_duration = (0.01f + 0.99f * d * d) * max_delay;
-      if (synchronized_) {
-        int index = roundf(d * static_cast<float>(kMultDivSteps));
-        CONSTRAIN(index, 0, kMultDivSteps-1);
-        do loop_duration = kMultDivs[index--] * static_cast<float>(smoothed_tap_delay_);
-        while (loop_duration > max_delay && index >= 0);
-      }
-      if (loop_point + loop_duration >= max_delay) {
-        loop_point = max_delay - loop_duration;
-      }
+      const float d = parameters.size;
+      const float loop_duration = synchronized_
+          ? ClockMultiple(d, max_delay, clock_period)
+          : (0.01f + 0.99f * d * d) * max_delay;
+      const float loop_point = LoopPoint(
+          parameters.position, max_delay, loop_duration);
+      const float loop_point_r = LoopPoint(
+          parameters.density, max_delay, loop_duration);
       float phase_increment = synchronized_
           ? 1.0f
           : SemitonesToRatio(parameters.pitch);
@@ -166,13 +229,15 @@ class LoopingSamplePlayer {
             loop_reset_ = loop_duration_;
           }
           tail_start_ = loop_duration_ - loop_reset_ + loop_point_;
+          tail_start_r_ = loop_duration_ - loop_reset_ + loop_point_r_;
           phase_ = 0.0f;
           tail_duration_ = std::min(
               kCrossfadeDuration,
               kCrossfadeDuration * phase_increment);
           loop_point_ = loop_point;
+          loop_point_r_ = loop_point_r;
           loop_duration_ = loop_duration;
-          ++num_loop_restarts_;
+          loop_restarted_ = true;
         }
         phase_ += phase_increment;
         
@@ -189,30 +254,22 @@ class LoopingSamplePlayer {
 
         int32_t position = delay_int - static_cast<int32_t>(
           (loop_duration_ - ph + loop_point_) * 4096.0f);
-        float l = buffer[0].ReadHermite((position >> 12), position << 4);
-        if (num_channels_ == 1) {
-          out[0] = l * gain;
-          out[1] = l * gain;
-        } else if (num_channels_ == 2) {
-          float r = buffer[1].ReadHermite((position >> 12), position << 4);
-          out[0] = (l + (r - l) * swap_channels) * gain;
-          out[1] = (r + (l - r) * swap_channels) * gain;
-        }
-        
+        int32_t position_r = delay_int - static_cast<int32_t>(
+          (loop_duration_ - ph + loop_point_r_) * 4096.0f);
+        out[0] = buffer[0].ReadHermite((position >> 12), position << 4) * gain;
+        out[1] = buffer_r.ReadHermite((position_r >> 12), position_r << 4) *
+            gain;
+
         if (gain != 1.0f) {
           gain = 1.0f - gain;
-          int32_t position = delay_int - static_cast<int32_t>(
+          position = delay_int - static_cast<int32_t>(
                 (-phase_ + tail_start_) * 4096.0f);
-        
-          float l = buffer[0].ReadHermite((position >> 12), position << 4);
-          if (num_channels_ == 1) {
-            out[0] += l * gain;
-            out[1] += l * gain;
-          } else if (num_channels_ == 2) {
-            float r = buffer[1].ReadHermite((position >> 12), position << 4);
-            out[0] += (l + (r - l) * swap_channels) * gain;
-            out[1] += (r + (l - r) * swap_channels) * gain;
-          }
+          position_r = delay_int - static_cast<int32_t>(
+                (-phase_ + tail_start_r_) * 4096.0f);
+          out[0] += buffer[0].ReadHermite((position >> 12), position << 4) *
+              gain;
+          out[1] += buffer_r.ReadHermite((position_r >> 12), position_r << 4) *
+              gain;
         }
         out += 2;
       }
@@ -220,20 +277,73 @@ class LoopingSamplePlayer {
   }
   
  private:
+  // Monsoon: the multiple or division of the clock period a knob picks
+  // (POSITION, DENSITY or SIZE), or the next shorter one that fits in the
+  // memory.
+  static float ClockMultiple(float knob, int32_t max_delay, float clock_period) {
+    int index = roundf(knob * static_cast<float>(kMultDivSteps));
+    CONSTRAIN(index, 0, kMultDivSteps-1);
+    float time;
+    do time = kMultDivs[index--] * clock_period;
+    while (time > max_delay && index >= 0);
+    return time;
+  }
+
+  // Monsoon: a delay time from a knob (POSITION or DENSITY), in samples:
+  // from 0 to the whole memory, or with a clock a multiple or division of
+  // its period.
+  float DelayTime(float knob, int32_t max_delay, float clock_period) const {
+    return synchronized_
+        ? ClockMultiple(knob, max_delay, clock_period)
+        : knob * knob * max_delay;
+  }
+
+  // Monsoon: where a frozen loop starts, from a knob (POSITION or DENSITY).
+  static float LoopPoint(float knob, int32_t max_delay, float loop_duration) {
+    float loop_point = knob * max_delay * 15.0f / 16.0f;
+    loop_point += kCrossfadeDuration;
+    if (loop_point + loop_duration >= max_delay) {
+      loop_point = max_delay - loop_duration;
+    }
+    return loop_point;
+  }
+
+  // Monsoon: the clock period, divided by 2, 4, ... until it fits in the
+  // memory. The knobs then pick multiples and divisions of it, as they do
+  // for a faster clock, so the table's 1x entry always fits.
+  float FoldClockPeriod(int32_t max_delay) {
+    float period = static_cast<float>(smoothed_tap_delay_);
+    uint8_t folds = 0;
+    while (period > max_delay ||
+           (folds < clock_folds_ && period > kClockFoldHysteresis * max_delay)) {
+      period *= 0.5f;
+      ++folds;
+    }
+    clock_folds_ = folds;
+    return period;
+  }
+
   float phase_;
   float current_delay_;
+  float current_delay_r_;  // Monsoon: the right channel's (DENSITY)
 
   float loop_point_;
+  float loop_point_r_;  // Monsoon: the right channel's (DENSITY)
+  float tail_start_r_;  // Monsoon: the right channel's
   float loop_duration_;
   float tail_start_;
   float tail_duration_;
   float loop_reset_;
 
-  bool synchronized_;
-  uint32_t num_loop_restarts_;
+  // Monsoon: packed (bit fields, and bytes below) to make room for the
+  // right channel's state above.
+  bool synchronized_ : 1;
+  bool loop_restarted_ : 1;
+  bool tap_counting_ : 1;  // Monsoon: a pulse started the count
+  uint8_t clock_folds_;  // Monsoon: times the clock was divided by 2
+  uint8_t num_channels_;
+  uint8_t sample_rate_khz_;  // Monsoon: the processing rate, 32 or 16
 
-  int32_t num_channels_;
-  int32_t elapsed_;
   int32_t tap_delay_;
   int32_t smoothed_tap_delay_;
   int32_t tap_delay_counter_;
