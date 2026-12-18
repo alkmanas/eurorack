@@ -35,6 +35,7 @@
 #include "clouds/drivers/adc.h"
 #include "clouds/drivers/gate_input.h"
 #include "clouds/dsp/parameters.h"
+#include "clouds/tune_quantizer.h"
 
 namespace clouds {
 
@@ -101,7 +102,10 @@ class CvScaler {
   
   float note_;
   float cv_c1_;
-  
+
+  // TUNE knob: -24/-12/0/+12/+24 semitones, equally spaced.
+  TuneQuantizer tune_quantizer_;
+
   bool previous_trigger_[kAdcLatency];
   bool previous_gate_[kAdcLatency];
   

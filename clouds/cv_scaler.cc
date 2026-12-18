@@ -75,7 +75,8 @@ void CvScaler::Init(CalibrationData* calibration_data) {
   calibration_data_ = calibration_data;
   fill(&smoothed_adc_value_[0], &smoothed_adc_value_[ADC_CHANNEL_LAST], 0.0f);
   note_ = 0.0f;
-  
+  tune_quantizer_.Init();
+
   fill(&previous_trigger_[0], &previous_trigger_[kAdcLatency], false);
   fill(&previous_gate_[0], &previous_gate_[kAdcLatency], false);
 }
@@ -134,11 +135,12 @@ void CvScaler::Read(Parameters* parameters) {
   parameters->stereo_spread = stereo;
   previous_stereo = stereo;
   
-  parameters->pitch = stmlib::Interpolate(
-      lut_quantized_pitch,
-      smoothed_adc_value_[ADC_PITCH_POTENTIOMETER],
-      1024.0f);
-  
+  // Monsoon: TUNE only gives -24, -12, 0, +12, +24 semitones, equally spaced
+  // (replaces the lut_quantized_pitch curve). V/OCT is still added below,
+  // unquantized.
+  parameters->pitch = tune_quantizer_.Process(
+      smoothed_adc_value_[ADC_PITCH_POTENTIOMETER]);
+
   float note = calibration_data_->pitch_offset;
   note += smoothed_adc_value_[ADC_V_OCT_CV] * calibration_data_->pitch_scale;
   if (fabs(note - note_) > 0.5f) {

@@ -35,7 +35,7 @@
 #include "clouds/dsp/correlator.h"
 #include "clouds/dsp/frame.h"
 #include "clouds/dsp/fx/diffuser.h"
-#include "clouds/dsp/fx/pitch_shifter.h"
+#include "clouds/dsp/fx/shimmer_shifter.h"
 #include "clouds/dsp/fx/reverb.h"
 #include "clouds/dsp/resonestor.h"
 #include "clouds/dsp/fx/oliverb.h"
@@ -128,7 +128,11 @@ class GranularProcessor {
   }
   
   inline PlaybackMode playback_mode() const { return playback_mode_; }
-  
+
+  // Increments once per delay time in Looping delay mode (once per loop when
+  // frozen). Written by the audio interrupt, read by the UI to flash LED 1.
+  inline uint32_t delay_clock_ticks() const { return delay_clock_ticks_; }
+
   inline void set_quality(int32_t quality) {
     set_num_channels(quality & 1 ? 1 : 2);
     set_low_fidelity(quality >> 1 ? true : false);
@@ -167,6 +171,7 @@ class GranularProcessor {
      
   void ResetFilters();
   void ProcessGranular(FloatFrame* input, FloatFrame* output, size_t size);
+  void UpdateDelayClock(size_t size);
 
   PlaybackMode playback_mode_;
   PlaybackMode previous_playback_mode_;
@@ -178,7 +183,14 @@ class GranularProcessor {
   bool reset_buffers_;
   float freeze_lp_;
   float dry_wet_;
-  
+  // Monsoon: reverb decay set by SIZE in Looping delay (see Process()).
+  float reverb_decay_;
+
+  // Delay clock for the LED (see delay_clock_ticks()).
+  float delay_clock_phase_;
+  uint32_t delay_clock_last_restarts_;
+  volatile uint32_t delay_clock_ticks_;
+
   void* buffer_[2];
   size_t buffer_size_[2];
   
@@ -193,7 +205,7 @@ class GranularProcessor {
   Reverb reverb_;
   Oliverb oliverb_;
   Resonestor resonestor_;
-  PitchShifter pitch_shifter_;
+  ShimmerShifter shimmer_shifter_;  // Monsoon: was PitchShifter
   stmlib::Svf fb_filter_[2];
   stmlib::Svf hp_filter_[2];
   stmlib::Svf lp_filter_[2];

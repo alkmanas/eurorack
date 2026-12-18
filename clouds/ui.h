@@ -121,7 +121,12 @@ class Ui {
   
   uint8_t load_save_location_;
   uint16_t ignore_releases_;
-  
+
+  // Delay clock LED: last tick seen from the processor, and how many more
+  // milliseconds the Freeze LED stays inverted.
+  uint32_t delay_clock_ticks_;
+  uint8_t delay_flash_remaining_;
+
   DISALLOW_COPY_AND_ASSIGN(Ui);
 };
 

@@ -38,6 +38,10 @@ namespace clouds {
 
 const int32_t kLongPressDuration = 1000;
 const int32_t kVeryLongPressDuration = 2500;
+// How long the Freeze LED blinks on each delay clock tick, in ms (LEDs are
+// repainted once per ms). The processor stops ticking for periods under
+// 60 ms, so a blink never covers more than half a period.
+const uint8_t kDelayFlashDuration = 30;
 
 using namespace stmlib;
 
@@ -55,7 +59,9 @@ void Ui::Init(
   meter_ = meter;
   mode_ = UI_MODE_SPLASH;
   ignore_releases_ = 0;
-  
+  delay_clock_ticks_ = processor_->delay_clock_ticks();
+  delay_flash_remaining_ = 0;
+
   const State& state = settings_->state();
   
   processor_->set_quality(state.quality & 3);
@@ -198,8 +204,24 @@ void Ui::PaintLeds() {
       break;
   }
 
+  // Delay clock: in Looping delay mode, the Freeze LED blinks once per delay
+  // time (once per loop when frozen). Each blink inverts the LED: a short
+  // flash on while running (LED off), a short gap while frozen (LED on).
+  uint32_t delay_clock_ticks = processor_->delay_clock_ticks();
+  if (delay_clock_ticks != delay_clock_ticks_) {
+    delay_clock_ticks_ = delay_clock_ticks;
+    delay_flash_remaining_ = kDelayFlashDuration;
+  }
+  bool delay_blink = false;
+  if (delay_flash_remaining_) {
+    --delay_flash_remaining_;
+    delay_blink = processor_->playback_mode() == PLAYBACK_MODE_LOOPING_DELAY;
+  }
+
   bool freeze = processor_->frozen();
-  if (processor_->reversed()) {
+  if (delay_blink) {
+    freeze = !freeze;  // wins over the reverse flicker if they coincide
+  } else if (processor_->reversed()) {
     freeze ^= flash;
   }
   leds_.set_freeze(freeze);

@@ -62,6 +62,52 @@ void GranularProcessor::Init(
   previous_playback_mode_ = PLAYBACK_MODE_LAST;
   reset_buffers_ = true;
   dry_wet_ = 0.0f;
+  reverb_decay_ = 0.5f;
+
+  delay_clock_phase_ = 0.0f;
+  delay_clock_last_restarts_ = 0;
+  delay_clock_ticks_ = 0;
+}
+
+// Below this period (in seconds) the delay clock stops ticking: faster
+// flashing could not be told apart from a steady light.
+const float kDelayClockMinPeriod = 0.06f;
+
+// Fastest change of the Looping delay reverb decay: full range in 0.5 s.
+const float kReverbDecaySlew = 2.0f / 32000.0f;
+
+// Called once per block in Looping delay mode, after the looper has run.
+// Only feeds the LED: it does not touch the audio.
+void GranularProcessor::UpdateDelayClock(size_t size) {
+  // |size| and the looper's times are both at the processing sample rate,
+  // which is halved in the low-fidelity (8-bit) qualities.
+  const float min_period = kDelayClockMinPeriod * sample_rate();
+  const uint32_t restarts = looper_.num_loop_restarts();
+  delay_clock_phase_ += static_cast<float>(size);
+
+  if (parameters_.freeze) {
+    // Frozen: tick on every loop restart, unless the loop is too short.
+    if (restarts != delay_clock_last_restarts_) {
+      delay_clock_last_restarts_ = restarts;
+      if (delay_clock_phase_ >= min_period) {
+        ++delay_clock_ticks_;
+      }
+      delay_clock_phase_ = 0.0f;
+    }
+  } else {
+    // Running: tick once per delay time actually heard.
+    delay_clock_last_restarts_ = restarts;
+    const float period = looper_.current_delay();
+    if (period < min_period) {
+      delay_clock_phase_ = 0.0f;
+    } else if (delay_clock_phase_ >= period) {
+      delay_clock_phase_ -= period;
+      if (delay_clock_phase_ >= period) {
+        delay_clock_phase_ = 0.0f;
+      }
+      ++delay_clock_ticks_;
+    }
+  }
 }
 
 void GranularProcessor::ResetFilters() {
@@ -135,6 +181,7 @@ void GranularProcessor::ProcessGranular(
       } else {
         looper_.Play(buffer_16_, parameters_, &output[0].l, size);
       }
+      UpdateDelayClock(size);
       break;
 
     case PLAYBACK_MODE_SPECTRAL:
@@ -354,23 +401,22 @@ void GranularProcessor::Process(
     diffuser_.Process(out_, size);
   }
 
-  if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY &&
-      (!parameters_.freeze || looper_.synchronized())) {
-    pitch_shifter_.set_ratio(SemitonesToRatio(parameters_.pitch));
-    pitch_shifter_.set_size(parameters_.size);
-    float x = parameters_.pitch;
-    const float limit = 0.7f;
-    const float slew = 0.4f;
-    float wet =
-      x < -limit ? 1.0f :
-      x < -limit + slew ? 1.0f - (x + limit) / slew:
-      x < limit - slew ? 0.0f :
-      x < limit ? 1.0f + (x - limit) / slew:
-      1.0f;
-    pitch_shifter_.set_dry_wet(wet);
-    pitch_shifter_.Process(out_, size);
+  // Monsoon: in Looping delay the pitch shifter no longer processes the echoes
+  // (which shifted every repeat again, so they climbed). It now feeds the
+  // reverb instead ("delay into input shimmer"): the echoes and the feedback
+  // stay at their pitch, and the octave is heard in the reverb tail, set by
+  // RVB. See shimmer_shifter.h: a filtered grain cloud that goes through the
+  // reverb's input diffusers, with TUNE changes crossfaded. While
+  // frozen and not synced TUNE changes the loop's playback speed instead, so
+  // the shimmer fades out.
+  const bool shimmer = playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY;
+  if (shimmer) {
+    const bool tune_sets_loop_speed =
+        parameters_.freeze && !looper_.synchronized();
+    shimmer_shifter_.SetPitch(
+        tune_sets_loop_speed ? 0.0f : parameters_.pitch, size);
   }
-  
+
   // Apply filters.
   if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY ||
       playback_mode_ == PLAYBACK_MODE_STRETCH) {
@@ -422,13 +468,39 @@ void GranularProcessor::Process(
       playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
     float reverb_amount = parameters_.reverb;
 
+    // Monsoon: in Looping delay SIZE sets the reverb decay (it had nothing
+    // else to do while the delay runs) and RVB only the amount. While frozen
+    // SIZE sets the loop length, so the decay holds. In the other modes the
+    // decay follows RVB as in Clouds. Slew-limited so that unfreezing with
+    // SIZE moved doesn't step the tank's feedback gain.
+    float decay = reverb_amount;
+    if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY) {
+      if (!parameters_.freeze) {
+        const float max_step = kReverbDecaySlew * static_cast<float>(size);
+        float step = parameters_.size - reverb_decay_;
+        CONSTRAIN(step, -max_step, max_step);
+        reverb_decay_ += step;
+      }
+      decay = reverb_decay_;
+    }
+
     reverb_.set_amount(reverb_amount * 0.54f);
     reverb_.set_diffusion(0.7f);
-    reverb_.set_time(0.35f + 0.63f * reverb_amount);
+    reverb_.set_time(0.35f + 0.63f * decay);
     reverb_.set_input_gain(0.2f);
     reverb_.set_lp(0.6f + 0.37f * feedback);
 
-    reverb_.Process(out_, size);
+    if (shimmer && shimmer_shifter_.active()) {
+      reverb_.Process(out_, &shimmer_shifter_, size);
+    } else {
+      if (shimmer) {
+        // Keeps the shifter's delay line filled, so it starts cleanly.
+        for (size_t i = 0; i < size; ++i) {
+          shimmer_shifter_.Write(0.5f * (out_[i].l + out_[i].r));
+        }
+      }
+      reverb_.Process(out_, size);
+    }
   }
 
   for (size_t i = 0; i < size; ++i) {
@@ -532,7 +604,7 @@ void GranularProcessor::Prepare() {
   
   if (!reset_buffers_ && playback_mode_changed && benign_change) {
     ResetFilters();
-    pitch_shifter_.Clear();
+    shimmer_shifter_.Clear();
     previous_playback_mode_ = playback_mode_;
   }
   
@@ -582,7 +654,12 @@ void GranularProcessor::Prepare() {
     correlator_.Init(
         &correlator_data[0],
         &correlator_data[correlator_block_size]);
-    pitch_shifter_.Init((uint16_t*)correlator_data);
+    // Monsoon: the shimmer (Looping delay only) shares the correlator's
+    // memory, which only Stretch and Oliverb use, and takes the free
+    // workspace after it too.
+    shimmer_shifter_.Init(
+        correlator_data,
+        correlator_block_size * 3 * sizeof(uint32_t) + allocator.free());
     
     if (playback_mode_ == PLAYBACK_MODE_SPECTRAL) {
       phase_vocoder_.Init(

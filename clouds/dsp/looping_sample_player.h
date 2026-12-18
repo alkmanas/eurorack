@@ -70,9 +70,16 @@ class LoopingSamplePlayer {
     tap_delay_counter_ = 0;
     synchronized_ = false;
     tail_duration_ = 1.0f;
+    num_loop_restarts_ = 0;
   }
-  
+
   inline bool synchronized() const { return synchronized_; }
+
+  // Delay time actually heard right now, in samples (glides to the target).
+  inline float current_delay() const { return current_delay_; }
+
+  // Counts every restart of the frozen loop (wraps around; compare values).
+  inline uint32_t num_loop_restarts() const { return num_loop_restarts_; }
   
   template<Resolution resolution>
   void Play(
@@ -165,6 +172,7 @@ class LoopingSamplePlayer {
               kCrossfadeDuration * phase_increment);
           loop_point_ = loop_point;
           loop_duration_ = loop_duration;
+          ++num_loop_restarts_;
         }
         phase_ += phase_increment;
         
@@ -222,7 +230,8 @@ class LoopingSamplePlayer {
   float loop_reset_;
 
   bool synchronized_;
-  
+  uint32_t num_loop_restarts_;
+
   int32_t num_channels_;
   int32_t elapsed_;
   int32_t tap_delay_;

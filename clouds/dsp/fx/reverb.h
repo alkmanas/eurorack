@@ -49,6 +49,48 @@ class Reverb {
   }
 
   void Process(FloatFrame* in_out, size_t size) {
+    ProcessInternal<false, NoFeed>(in_out, NULL, size);
+  }
+
+  // Monsoon shimmer: for each frame of |in_out|, feed->Tick(frame,
+  // &direct_gain, &shifted) is called first. The reverb's input is then
+  // (l + r) * direct_gain + shifted, which goes through the input diffusers
+  // as usual. The dry signal the reverb is mixed with is still |in_out|. Per
+  // sample, so no block buffers are needed (RAM and stack are nearly full).
+  template<typename Feed>
+  void Process(FloatFrame* in_out, Feed* feed, size_t size) {
+    ProcessInternal<true, Feed>(in_out, feed, size);
+  }
+
+  inline void set_amount(float amount) {
+    amount_ = amount;
+  }
+
+  inline void set_input_gain(float input_gain) {
+    input_gain_ = input_gain;
+  }
+
+  inline void set_time(float reverb_time) {
+    reverb_time_ = reverb_time;
+  }
+
+  inline void set_diffusion(float diffusion) {
+    diffusion_ = diffusion;
+  }
+
+  inline void set_lp(float lp) {
+    lp_ = lp;
+  }
+
+ private:
+  struct NoFeed {
+    inline void Tick(const FloatFrame& in, float* g, float* shifted) { }
+  };
+
+  // With shimmer false this is the original Clouds reverb, operation for
+  // operation.
+  template<bool shimmer, typename Feed>
+  void ProcessInternal(FloatFrame* in_out, Feed* feed, size_t size) {
     // This is the Griesinger topology described in the Dattorro paper
     // (4 AP diffusers on the input, then a loop of 2x 2AP+1Delay).
     // Modulation is applied in the loop of the first diffuser AP for additional
@@ -93,7 +135,15 @@ class Reverb {
       c.Interpolate(ap1, 10.0f, LFO_1, 60.0f, 1.0f);
       c.Write(ap1, 100, 0.0f);
 
-      c.Read(in_out->l + in_out->r, gain);
+      if (shimmer) {
+        float direct_gain;
+        float shifted;
+        feed->Tick(*in_out, &direct_gain, &shifted);
+        c.Read(in_out->l + in_out->r, gain * direct_gain);
+        c.Read(shifted, gain);
+      } else {
+        c.Read(in_out->l + in_out->r, gain);
+      }
 
       // Diffuse through 4 allpasses.
       c.Read(ap1 TAIL, kap);
@@ -139,27 +189,6 @@ class Reverb {
     lp_decay_2_ = lp_2;
   }
 
-  inline void set_amount(float amount) {
-    amount_ = amount;
-  }
-
-  inline void set_input_gain(float input_gain) {
-    input_gain_ = input_gain;
-  }
-
-  inline void set_time(float reverb_time) {
-    reverb_time_ = reverb_time;
-  }
-
-  inline void set_diffusion(float diffusion) {
-    diffusion_ = diffusion;
-  }
-
-  inline void set_lp(float lp) {
-    lp_ = lp;
-  }
-
- private:
   typedef FxEngine<16384, FORMAT_12_BIT> E;
   E engine_;
 
