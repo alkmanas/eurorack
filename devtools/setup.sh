@@ -15,6 +15,8 @@
 
 set -euo pipefail
 
+# Not from devtools/env.sh: that also puts the Python 2.7 shim on PATH, which
+# must not be in the way while the tools below are installed.
 export MONSOON_TOOLCHAIN="${MONSOON_TOOLCHAIN:-$HOME/opt/gcc-arm-none-eabi-4_8-2013q4}"
 export MONSOON_PY27="${MONSOON_PY27:-$HOME/opt/monsoon-py27}"
 export MAMBA_ROOT_PREFIX="${MAMBA_ROOT_PREFIX:-$HOME/opt/micromamba}"
@@ -67,7 +69,6 @@ else
   mkdir -p "$(dirname "$MONSOON_TOOLCHAIN")"
   mv "$tmp/x/$GCC_DIRNAME" "$MONSOON_TOOLCHAIN"
 fi
-"$MONSOON_TOOLCHAIN/bin/arm-none-eabi-gcc" --version | head -1
 
 step "Python 2.7 env ($MONSOON_PY27)"
 if [ -x "$MONSOON_PY27/bin/python" ]; then
@@ -75,8 +76,6 @@ if [ -x "$MONSOON_PY27/bin/python" ]; then
 else
   micromamba create -y -p "$MONSOON_PY27" --platform osx-64 -c conda-forge "${PY27_SPECS[@]}"
 fi
-MPLBACKEND=Agg "$MONSOON_PY27/bin/python" -c \
-  'import sys, numpy, scipy.signal, pylab; print("python %s, numpy %s, scipy %s" % (sys.version.split()[0], numpy.__version__, scipy.__version__))'
 
 step "Git submodules (stmlib, stm_audio_bootloader)"
 # Only these two are needed for Clouds/Monsoon; the AVR ones are skipped.
@@ -90,6 +89,7 @@ git -C stmlib fetch -q mqtthiqs
 # in for that one URL only (other SSH remotes you add are left alone).
 git config url."https://github.com/mqtthiqs/stmlib.git".insteadOf "git@github.com:mqtthiqs/stmlib.git"
 
+# Also checks the compiler and the Python env installed above.
 step "Checking the environment"
 make --no-print-directory doctor
 

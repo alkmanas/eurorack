@@ -3,8 +3,8 @@
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$ROOT"
+. devtools/env.sh
 
-MONSOON_TOOLCHAIN="${MONSOON_TOOLCHAIN:-$HOME/opt/gcc-arm-none-eabi-4_8-2013q4}"
 fail=0
 ok()   { printf '  ok    %s\n' "$*"; }
 warn() { printf '  warn  %s\n' "$*"; }
@@ -21,7 +21,7 @@ else
   bad "no toolchain at $MONSOON_TOOLCHAIN (run devtools/setup.sh)"
 fi
 
-if py="$(MPLBACKEND=Agg devtools/bin/python -c 'import sys, numpy, scipy.signal, pylab; print("%s numpy %s scipy %s" % (sys.version.split()[0], numpy.__version__, scipy.__version__))' 2>&1)"; then
+if py="$(devtools/bin/python -c 'import sys, numpy, scipy.signal, pylab; print("%s numpy %s scipy %s" % (sys.version.split()[0], numpy.__version__, scipy.__version__))' 2>&1)"; then
   case "$py" in
     2.7*"numpy 1.11"*) ok "python $py" ;;
     2.7*) warn "python $py: numpy >= 1.12 breaks the WAV encoder (wants 1.11.x)" ;;
@@ -42,8 +42,8 @@ esac
 
 while read -r line; do
   [ -z "$line" ] && continue
-  name="$(echo "$line" | awk '{print $2}')"
-  sha="$(echo "$line" | awk '{print $1}' | tr -d '+U-')"
+  read -r sha name _ <<< "$line"
+  sha="${sha#[-+U]}"
   case "$line" in
     -*) bad "submodule $name not initialised (run devtools/setup.sh)" ;;
     +*) bad "submodule $name is not at the commit this branch pins (run: git submodule update $name)" ;;

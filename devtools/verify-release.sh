@@ -11,8 +11,8 @@ set -euo pipefail
 
 ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$ROOT"
+. devtools/env.sh  # TOOLCHAIN_PATH
 
-TOOLCHAIN_PATH="${TOOLCHAIN_PATH:-$HOME/opt/gcc-arm-none-eabi-4_8-2013q4/}"
 OBJCOPY="${TOOLCHAIN_PATH}bin/arm-none-eabi-objcopy"
 RELEASE_URL="https://github.com/boourns/eurorack/releases/download/monsoon_firmwares_v1"
 

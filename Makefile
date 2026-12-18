@@ -93,7 +93,7 @@ resources:
 	devtools/bin/python stmlib/tools/resources_compiler.py clouds/resources/resources.py
 
 clean:
-	rm -rf build/clouds build/clouds_bootloader
+	rm -rf $(BUILD) $(dir $(BL_ELF))
 
 # Builds from uncommitted changes get "-dirty-" plus a hash of the update file,
 # so a later dirty build of the same commit doesn't overwrite an earlier one.
