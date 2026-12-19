@@ -38,6 +38,12 @@ make switch V=parasites    # checks out the branch, moves the submodules, cleans
 Use this rather than a plain `git checkout`, because each branch pins a different
 `stmlib` commit.
 
+`monsoon-parasites` keeps only what this firmware builds from: `clouds/`, the
+`stmlib` and `stm_audio_bootloader` submodules, and `devtools/`. The folders of
+the other Mutable Instruments modules (Braids, Rings, Warps, ...), `tools/`
+and the AVR submodules were removed from it. The other two branches still
+have them, and so does the history.
+
 Remotes: `boourns` (the Monsoon fork), `mutable` (upstream Mutable
 Instruments) and `alkmanas` (your fork, where `monsoon-parasites` is pushed).
 `monsoon-parasites` still tracks `boourns/parasites`, so `git status` counts

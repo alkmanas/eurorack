@@ -78,7 +78,8 @@ else
 fi
 
 step "Git submodules (stmlib, stm_audio_bootloader)"
-# Only these two are needed for Clouds/Monsoon; the AVR ones are skipped.
+# Only these two are needed for Clouds/Monsoon. monsoon-parasites has no
+# others; the stock and jkammerl branches also list AVR ones, skipped here.
 git submodule update --init stmlib stm_audio_bootloader
 if ! git -C stmlib remote | grep -qx mqtthiqs; then
   git -C stmlib remote add mqtthiqs https://github.com/mqtthiqs/stmlib.git
