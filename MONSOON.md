@@ -65,15 +65,32 @@ See them with `git log --author=Burns -- clouds`.
 - TUNE gives only -24, -12, 0, +12, +24 semitones (`clouds/tune_quantizer.h`).
 - Looping delay: the Freeze LED blinks once per delay time; SIZE sets the
   reverb decay; TUNE drives a shimmer in the reverb instead of shifting the
-  echoes (`clouds/dsp/fx/shimmer_shifter.h`). There TUNE is not stepped: each
-  step has a flat spot (8 % of the knob's travel), and across each zone edge
-  the shimmer moves gradually as the knob turns, fading in from 0 to +-12 and
-  crossfading the octaves between +-12 and +-24.
+  echoes (`clouds/dsp/fx/shimmer_shifter.h`). There TUNE is not stepped:
+  the shimmer moves gradually as the knob turns, fading in from 0 to +-12
+  and crossfading the octaves between +-12 and +-24, with a flat spot at
+  each step. In % of the knob's travel, from noon outwards: 0 for 4 % on
+  each side, the fade-in over 18 %, +-12 for 5.5 %, the crossfade over
+  12.5 %, then +-24 for the last 10 % (`TuneQuantizer::Blend()`). The +-12
+  spots sit inside the stepped +-12 zones of the other modes, so freezing
+  (where TUNE sets the loop's speed in steps) keeps the same octave.
+  The shimmer's level starts slowly along the fade-in. In the type fed back
+  from the reverb's output, the amount of feedback grows with the square of
+  the distance along it: the first octave is about 25 dB below its full
+  level after a fifth of the fade-in and 10 dB below half way, and the
+  octaves after it follow later.
 - The shimmer's grains are long (about 150 to 180 ms, four overlapping in
   each of two clouds), so the shifted notes swell rather than flutter: its
   delay line is stored at 16 kHz to hold them. Fed back from the reverb's
-  output, each grain is detuned by up to +-3 cents. Downward shifts get a
-  low-pass after the grains against the images of the 16 kHz line.
+  output, each grain is detuned by up to +-3 cents.
+- Shimmer below 0 (-12, -24): no grain clouds there, as their random starts
+  spread each note over about 9 Hz, 1.4 semitones at 110 Hz. Two heads take
+  turns every 125 ms instead, and each starts where the stored signal best
+  matches what the other one is playing, so the notes stay steady. At -24 a
+  -12 copy, 8 dB quieter, is mixed in to make the notes easier to hear, and a
+  low cut on the shifted sound (200 Hz at -12, 100 Hz at -24, 12 dB per
+  octave, again on every pass) keeps the lowest octaves from piling up. Both
+  shimmer types use it. With V/OCT, a step below 0 and one above it meet at
+  silence between them.
 - Looping delay, two delay times: POSITION sets the left channel's and
   DENSITY the right one's (each from 0 to the whole memory; with a clock,
   each picks a multiple or division of it, from the same table). While

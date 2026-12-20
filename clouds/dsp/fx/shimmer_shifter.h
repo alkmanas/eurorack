@@ -45,12 +45,27 @@
 //    adds them, so twice as many grains blur each other.
 // 4. Stores the delay line at half the sample rate. The pre-filter's 6 kHz
 //    low-pass already keeps the input mostly below the line's 8 kHz limit,
-//    and the line then holds twice the time, so
-//    the grains can be twice as long (150 to 180 ms): their level wobble is
-//    slower, heard as a swell rather than as grain. Longer grains replay
-//    each attack over a longer time, though. Shifting down, a low-pass after
-//    the grains removes the images that reading a 16 kHz line slowly leaves
-//    (see kShimmerImageLowPass).
+//    and the line then holds twice the time, so the grains can be twice as
+//    long (150 to 180 ms): their level wobble is slower, heard as a swell
+//    rather than as grain. Longer grains replay each attack over a longer
+//    time, though.
+//
+// Shifting down is different. Grains that start at random points do not line
+// up, which spreads every note over about 9 Hz whatever its pitch: a tenth
+// of a semitone at 1760 Hz, but 1.4 semitones at 110 Hz and 2.7 at 55 Hz.
+// So below a ratio of 1 "down voices" replace the cloud:
+// 1. Each has only two heads, which take turns every 125 ms and cross over
+//    all that time. Before each turn, a search through the last 180 ms or so
+//    finds where the stored signal best matches what the other head is about
+//    to play, and the next head starts there (as in WSOLA). The two then add
+//    up in phase, and a steady note stays steady. The search is spread over
+//    50 ms of blocks (see SearchStep()).
+// 2. There is one voice per octave. At -24 the -12 voice stays on quietly:
+//    two octaves down a chord is hard to make out with any method.
+// 3. The allpasses are bypassed, since nothing needs blurring.
+// 4. A low-pass per voice removes the images that reading a 16 kHz line
+//    slowly leaves (see kShimmerImageLowPass), and a low cut on their sum
+//    keeps the lowest octaves from piling up in the reverb.
 //
 // The result goes into the reverb's input, before its diffusers, which smear
 // it again. Each grain replays an attack once: without the diffusion before
@@ -71,8 +86,11 @@
 // - Between two shifted steps (such as +12 and +24), that share of the new
 //   grains (spread evenly, not at random) take the upper ratio, so the two
 //   octaves crossfade at constant power. Each grain keeps the ratio it
-//   started with.
-// - Between 0 and +-12, the shimmer's level follows the knob instead.
+//   started with. Shifting down, the two down voices crossfade instead.
+// - Between 0 and +-12, the shimmer's level follows the knob instead. The
+//   cloud and the down voices share their memory, so they never run
+//   together: with V/OCT, a step below 0 and one above it meet at silence
+//   somewhere between them, as -12 and +12 do at 0.
 // The level follows the knob through a short slew (kShimmerSlewTime), so a
 // fast turn still fades; the share needs none, as it only applies to grains
 // that start after it changes.
@@ -194,21 +212,57 @@ const float kShimmerLowPass = 6000.0f;
 // share of the grains take it (see UpdateFilters()).
 const float kShimmerFilterShare = 0.35f;
 
-// Shifting down, the grains read the half-rate line slower than it was
-// written, and the 4-point reads leave images of its spectrum mirrored about
-// 8 kHz, which land at (16 kHz - f) * ratio. A 4-pole low-pass on the
-// voices' sum, at kShimmerImageLowPass * ratio, lies between the shifted
-// band (up to 6 kHz * ratio) and the images (from 10 kHz * ratio). Shifting
-// up, the images fold back (above 16 kHz) onto the shifted band itself, so
-// it is used only for ratios below 1; it follows the ratio in use like the
-// pre-filter (see UpdateFilters()).
-const float kShimmerImageLowPass = 7000.0f;
-// It fades in and out over this time (seconds) when the ratio crosses 1,
-// which V/OCT can do with the shimmer at full level.
-const float kShimmerImageFadeTime = 0.005f;
+// Down voices. Times are in samples at 32 kHz, and the lengths searched and
+// compared in samples of the (half-rate) line.
+// Time from one splice to the next, and length of the crossfade: 125 ms. A
+// head plays for two of them. A whole number of 32-sample blocks.
+const int32_t kShimmerDownHop = 4000;
+// The second voice splices this long after the first one (62 blocks), so
+// their searches do not overlap.
+const int32_t kShimmerDownStagger = 1984;
+// The search starts this long before the splice, and spends the last
+// kShimmerRefineTime refining its result.
+const int32_t kShimmerSearchTime = 1600;
+const int32_t kShimmerRefineTime = 128;
+// Length compared (48 ms), and widest range of start points searched.
+const int32_t kShimmerMatchSize = 768;
+const int32_t kShimmerSearchRange = 2216;
+const int32_t kShimmerSearchStep = 4;
+const int32_t kShimmerCoarseStride = 8;
+const int32_t kShimmerRefineStride = 2;
+const int32_t kShimmerRefinePerBlock = 3;
+// Line samples kept clear of both ends of the line by the heads.
+const int32_t kShimmerDownMargin = 8;
+// Start points are at least kShimmerMatchSize old at the splice, so that all
+// of what is compared is stored, plus this much as they are compared before.
+const int32_t kShimmerSearchLead = 96;
 
-// Allpasses after the pre-filter, in one line of kShimmerDiffuserSize
-// samples, like the reverb's input diffusers.
+// Level of a down voice at -12, where 1 is one of the cloud's two voices. Two
+// of those add up to 1.41, as uncorrelated signals, so this is 3 dB less. At
+// -24 it is twice that, 3 dB more, as the reverb returns less there.
+const float kShimmerDownLevel = 1.0f;
+const float kShimmerDownMaxLevel = 2.0f;
+// Level of the -12 voice at -24, relative to the -24 one. It comes in below
+// -15 semitones and is complete from -21.
+const float kShimmerDownCopy = 0.4f;
+const float kShimmerDownCopyStart = -15.0f;
+const float kShimmerDownCopyRange = 6.0f;
+// Low cut on the down voices' sum, 2-pole: 200 Hz at -12, 100 Hz at -24. Fed
+// from the reverb's output it acts again on every pass.
+const float kShimmerLowCut = 400.0f;  // times the ratio
+const float kShimmerLowCutMin = 100.0f;
+const float kShimmerLowCutMax = 200.0f;
+
+// The down voices read the half-rate line slower than it was written, and
+// the 4-point reads leave images of its spectrum mirrored about 8 kHz, which
+// land at (16 kHz - f) * ratio. A 4-pole low-pass on each voice, at
+// kShimmerImageLowPass * ratio, lies between the shifted band (up to 6 kHz *
+// ratio) and the images (from 10 kHz * ratio). Shifting up, the images fold
+// back (above 16 kHz) onto the shifted band itself, so the cloud has none.
+const float kShimmerImageLowPass = 7000.0f;
+
+// Allpasses after the pre-filter (for the cloud only), in one line of
+// kShimmerDiffuserSize samples, like the reverb's input diffusers.
 const int32_t kShimmerDiffuserSize = 1024;  // power of 2
 const int32_t kShimmerNumDiffusers = 4;
 const int32_t kShimmerDiffuserLength[kShimmerNumDiffusers] = {
@@ -230,19 +284,21 @@ class ShimmerShifter {
   ShimmerShifter() { }
   ~ShimmerShifter() { }
 
-  // |memory| (4-byte aligned, |memory_size| bytes) holds the grain state,
-  // the allpasses and the delay line.
+  // |memory| (4-byte aligned, |memory_size| bytes) holds the state of the
+  // cloud or of the down voices, the allpasses and the delay line.
   // set_feed() must have been called once before.
   void Init(void* memory, size_t memory_size) {
     feedback_gain_ = 0.0f;
     tail_direct_ = kShimmerTailDirect[SHIMMER_INTERVAL_OCTAVE];
-    // The voices, the low-pass against the images (see image_filter()), the
-    // allpasses' line (see diffuser()), then the delay line (see line()).
-    // The delay line has 3 guard samples at the end that repeat the first 3,
-    // so a 4-point read never wraps in the middle.
+    // The voices (see also down()), the allpasses' line (see diffuser()),
+    // then the delay line (see line()). The delay line has 3 guard samples
+    // at the end that repeat the first 3, so a 4-point read never wraps in
+    // the middle.
+    STATIC_ASSERT(sizeof(Voice) * kShimmerNumVoices <= kStateSize, cloud_fits);
+    STATIC_ASSERT(sizeof(DownState) <= kStateSize, down_voices_fit);
     voices_ = static_cast<Voice*>(memory);
-    size_t size = (memory_size - sizeof(Voice) * kShimmerNumVoices -
-        sizeof(ImageFilter)) / sizeof(int16_t) - 3 - kShimmerDiffuserSize;
+    size_t size = (memory_size - kStateSize) / sizeof(int16_t) - 3 -
+        kShimmerDiffuserSize;
     size_ = size < kShimmerMaxBufferSize ? size : kShimmerMaxBufferSize;
     // 2-pole Butterworth high-pass. The low-passes follow the ratio (see
     // UpdateFilters()); Clear() sets them and every filter's state.
@@ -262,6 +318,7 @@ class ShimmerShifter {
     wet_ = wet_target_ = 0.0f;
     active_ = false;
     feed_ = pending_feed_;
+    down_ = false;
     ResetVoices();
     UpdateFilters();
   }
@@ -273,14 +330,35 @@ class ShimmerShifter {
   void SetPitch(float pitch, float blend, size_t block_size) {
     const float wet_low = WetAmount(pitch);
     const float wet_high = WetAmount(pitch + 12.0f);
-    const float wet = stmlib::Crossfade(wet_low, wet_high, blend);
+    float wet = stmlib::Crossfade(wet_low, wet_high, blend);
+    // Share of the upper step: a step without shimmer (0) gets none, so it is
+    // heard as a lower level, not as an unshifted signal. Not slewed for the
+    // cloud: at a step, (low, share 1) turns into (high, share 0), which must
+    // stay the same ratio.
+    float share = wet > 0.0f ? blend * wet_high / wet : 0.0f;
+    bool down = pitch < 0.0f;
+    if (down && pitch + 12.0f > 0.0f) {
+      // One step down and one up (with V/OCT, or next to 0): the down voice
+      // fades out, then the cloud fades in.
+      // Just above -12, the step above is too close to 0 to have any shimmer:
+      // the split is 1, which leaves nothing to the cloud.
+      const float split = wet_low / (wet_low + wet_high);
+      down = blend < split || split >= 1.0f;
+      share = down ? 0.0f : 1.0f;
+      wet = down
+          ? wet_low * (1.0f - blend / split)
+          : wet_high * (blend - split) / (1.0f - split);
+    }
     wet_target_ = wet;
-    if (pending_feed_ != feed_) {
+    if (pending_feed_ != feed_ || (wet > 0.0f && down != down_)) {
       // Fade out, switch, fade back in: the two feeds hear different
       // signals, and the input feed also turns the unshifted input down.
-      // The line holds the other feed's signal, at another level.
+      // The line holds the other feed's signal, at another level. The cloud
+      // and the down voices share their memory, and only the cloud's line
+      // goes through the allpasses.
       if (wet_ == 0.0f) {
         feed_ = pending_feed_;
+        down_ = wet > 0.0f ? down : down_;
         ClearLines();
       } else {
         wet_target_ = 0.0f;
@@ -288,20 +366,22 @@ class ShimmerShifter {
     }
 
     if (wet_target_ > 0.0f) {
-      // Share of the grains at the upper ratio: a step without shimmer (0)
-      // gets none, so it is heard as a lower level, not as unshifted grains.
-      // Not slewed: at a step, (low, share 1) turns into (high, share 0),
-      // which must stay the same ratio.
-      share_ = blend * wet_high / wet;
+      share_ = share;
       ratio_low_ = stmlib::SemitonesToRatio(pitch);
-      if (wet_ == 0.0f) {
-        // Starting from silence: drops grains left at an old ratio, and
-        // starts the voices part way through, at a steady level.
+      // Starting from silence: drops grains left at an old ratio, and starts
+      // the voices part way through, at a steady level.
+      const bool start = wet_ == 0.0f;
+      if (down_) {
+        SetDownVoices(pitch, start);
+      } else if (start) {
         ResetVoices();
         StartVoices();
       }
     }
     // When turning off, the ratio and the share stay while fading out.
+    if (down_ && (wet_ > 0.0f || wet_target_ > 0.0f)) {
+      UpdateDownVoices(static_cast<int32_t>(block_size));
+    }
 
     const float direct = stmlib::Crossfade(
         kShimmerTailDirect[Interval(ratio_low_)],
@@ -345,15 +425,14 @@ class ShimmerShifter {
       *shifted = 0.0f;
     } else if (feed_ == SHIMMER_FEED_INPUT) {
       // The shifter works on the average of l and r (which keeps it within
-      // its 16-bit line), hence the 2. The two voices are uncorrelated, so
-      // their sum is scaled by 1 / sqrt(2) to keep the level of one. Direct
+      // its 16-bit line), hence the 2. The cloud's two voices are uncorrelated,
+      // so their sum is scaled by 1 / sqrt(2) to keep the level of one. Direct
       // and shifted signals are uncorrelated too, so they are crossfaded at
       // about constant power.
       const float voices = Process(0.5f * (in.l + in.r));
       // Squared, so that the shimmer comes in gradually as TUNE leaves 0:
       // about -15 dB a third of the way through the knob's ramp, -7 dB half
-      // way. Fed from the output it is not: each pass is scaled again, so
-      // the octaves come in gradually anyway (the nth one as wet^n).
+      // way.
       const float wet = wet_ * wet_;
       *direct_gain = 1.0f - wet * wet;
       *shifted = 2.0f * 0.7071f * wet * (2.0f - wet) * voices;
@@ -361,11 +440,18 @@ class ShimmerShifter {
       // The shifter works on the tail (scaled by kShimmerTailLevel and
       // soft-limited, so a loud tail cannot clip the line), and the
       // unshifted input stays in, turned down by what the octaves add. The
-      // grains carry their interval's feedback gain (see StartGrain()).
+      // grains and the down voices carry their interval's feedback gain (see
+      // StartGrain() and SetDownVoices()).
       const float voices = Process(
           2.0f * stmlib::SoftClip(0.5f * kShimmerTailLevel * tail));
-      *direct_gain = 1.0f - (1.0f - tail_direct_) * wet_;
-      *shifted = feedback_gain_ * (1.0f / kShimmerTailLevel) * wet_ * voices;
+      // The feedback grows as TUNE leaves 0, squared here too: in proportion
+      // to the knob, the first octave was within 11 dB of its full level
+      // after a fifth of the ramp. Squared it is about 25 dB below there,
+      // and 10 dB below half way. Every pass is scaled again, so the nth
+      // octave comes in as wet^n, after the ones before it.
+      const float wet = wet_ * wet_;
+      *direct_gain = 1.0f - (1.0f - tail_direct_) * wet;
+      *shifted = feedback_gain_ * (1.0f / kShimmerTailLevel) * wet * voices;
     }
   }
 
@@ -407,11 +493,41 @@ class ShimmerShifter {
     }
   };
 
-  struct ImageFilter {
-    LowPass4 lp;
-    float mix;          // 0 (bypassed) to 1, fades towards |on|
-    bool on;            // the ratio in use is below 1
+  // Two heads that take turns, crossfading.
+  struct DownVoice {
+    float delay[2];     // as in Grain
+    float rate[2];
+    int32_t newest;     // the head that is fading in
+    int32_t countdown;  // samples until the next splice
+    float phase;        // 0 to 1 from one splice to the next
+    float ratio;        // taken by the next head
+    float gain;
+    float gain_target;
+    LowPass4 lp;        // against the images (see kShimmerImageLowPass)
+
+    // The search for the next head's start point. Start points are counted
+    // in line samples further back than where the head that is playing will
+    // be at the splice, which is at |base| in the line.
+    bool searching;
+    bool refining;
+    int32_t base;
+    int32_t offset;       // to compare next, counting down
+    int32_t last_offset;
+    int32_t best_offset;
+    float best_match;
   };
+
+  // In the same memory as the cloud's voices.
+  struct DownState {
+    DownVoice voices[2];
+    int32_t low;  // which voice plays the lower of the two steps
+    stmlib::Svf low_cut;
+  };
+
+  // The cloud's voices take 328 bytes. The size is kept at what it was with
+  // the filter that used to follow them, as the length of the line sets the
+  // length of the grains at +24.
+  enum { kStateSize = 376 };
 
   static inline float Random(Voice* v) {
     v->rng = v->rng * 1664525u + 1013904223u;
@@ -441,15 +557,16 @@ class ShimmerShifter {
             SHIMMER_INTERVAL_OCTAVE : SHIMMER_INTERVAL_OTHER;
   }
 
-  // The low-pass against the images, right after the voices (out of the
+  // The down voices, in the memory of the cloud's (out of the
   // always-allocated RAM, like them).
-  inline ImageFilter* image_filter() const {
-    return reinterpret_cast<ImageFilter*>(voices_ + kShimmerNumVoices);
+  inline DownState* down() const {
+    return reinterpret_cast<DownState*>(voices_);
   }
 
-  // The allpasses' line, right after the low-pass against the images.
+  // The allpasses' line, right after the voices.
   inline int16_t* diffuser() const {
-    return reinterpret_cast<int16_t*>(image_filter() + 1);
+    return reinterpret_cast<int16_t*>(
+        reinterpret_cast<uint8_t*>(voices_) + kStateSize);
   }
 
   // The delay line, right after the allpasses' line.
@@ -457,15 +574,12 @@ class ShimmerShifter {
     return diffuser() + kShimmerDiffuserSize;
   }
 
-  // Silences the allpasses, the delay line, the pre-filter and the low-pass
-  // against the images.
+  // Silences the allpasses, the delay line and the pre-filter.
   void ClearLines() {
     memset(diffuser(), 0,
            (kShimmerDiffuserSize + size_ + 3) * sizeof(int16_t));
     hp_.Reset();
     lp_.Reset();
-    image_filter()->lp.Reset();
-    image_filter()->mix = 0.0f;
   }
 
   // Resets every field: Stretch and Oliverb use this memory too.
@@ -561,35 +675,302 @@ class ShimmerShifter {
     return length;
   }
 
+  // Start points for a head at |ratio|, in line samples behind the newest
+  // one: young enough to play for two hops without falling off the line, old
+  // enough for SearchStep(). Close to a ratio of 1 the heads hardly fall
+  // back, so there they must start further back for what the search compares
+  // with to be stored in time.
+  static int32_t MinDownDelay(float ratio) {
+    const int32_t travel = static_cast<int32_t>(
+        (1.0f - ratio) * static_cast<float>(kShimmerDownHop / 2));
+    const int32_t min = kShimmerMatchSize + kShimmerDownMargin +
+        kShimmerSearchLead;
+    const int32_t min_stored = kShimmerMatchSize + kShimmerDownMargin +
+        kShimmerSearchTime / 2 - travel;
+    return min_stored > min ? min_stored : min;
+  }
+  int32_t MaxDownDelay(float ratio) const {
+    const int32_t travel = static_cast<int32_t>(
+        (1.0f - ratio) * static_cast<float>(kShimmerDownHop));
+    const int32_t max = static_cast<int32_t>(size_) - kShimmerDownMargin -
+        travel;
+    const int32_t max_searched = MinDownDelay(ratio) + kShimmerSearchRange;
+    return max < max_searched ? max : max_searched;
+  }
+
+  static float DownLevel(float ratio) {
+    float level = kShimmerDownLevel * 0.5f / ratio;
+    CONSTRAIN(level, kShimmerDownLevel, kShimmerDownMaxLevel);
+    return level;
+  }
+
+  void StartDownVoice(DownVoice* voice, float ratio, int32_t countdown) {
+    for (int32_t i = 0; i < 2; ++i) {
+      voice->delay[i] = 2.0f * static_cast<float>(MinDownDelay(ratio));
+      voice->rate[i] = 1.0f - ratio;
+    }
+    voice->newest = 0;
+    voice->countdown = countdown;
+    voice->ratio = ratio;
+    voice->gain = 0.0f;
+    voice->searching = false;
+    voice->best_offset = 0;
+    voice->lp.Reset();
+    voice->lp.set_f(kShimmerImageLowPass * ratio / kShimmerSampleRate);
+  }
+
+  // Sets the ratio and the level of both down voices for TUNE, from
+  // |ratio_low_| and |share_|. |start|: from silence.
+  void SetDownVoices(float pitch, bool start) {
+    DownState* down = this->down();
+    if (start) {
+      down->low = 0;
+      down->low_cut.Reset();
+      for (int32_t i = 0; i < 2; ++i) {
+        StartDownVoice(&down->voices[i], ratio_low_, kShimmerDownHop);
+      }
+    } else {
+      // At a step the voice that played the upper one now plays the lower
+      // one, or the other way round.
+      const float change = ratio_low_ / down->voices[down->low].ratio;
+      if (change > 1.4142f || change < 0.7071f) {
+        down->low ^= 1;
+      }
+    }
+
+    // The two steps crossfade at constant power. The -12 copy at -24 does
+    // not go through silence on the way to or from -12.
+    const float feed_gain = feed_ == SHIMMER_FEED_TAIL
+        ? kShimmerTailGain[SHIMMER_INTERVAL_DOWN] : 1.0f;
+    const float level_low = feed_gain * DownLevel(ratio_low_);
+    const float level_high = feed_gain * DownLevel(2.0f * ratio_low_);
+    float copy = (kShimmerDownCopyStart - pitch) / kShimmerDownCopyRange;
+    CONSTRAIN(copy, 0.0f, 1.0f);
+    copy *= kShimmerDownCopy * level_low;
+    for (int32_t i = 0; i < 2; ++i) {
+      DownVoice* voice = &down->voices[down->low ^ i];
+      const DownVoice& other = down->voices[down->low ^ i ^ 1];
+      const float ratio = i ? 2.0f * ratio_low_ : ratio_low_;
+      const float gain = i
+          ? sqrtf(share_ * level_high * level_high +
+              (1.0f - share_) * copy * copy)
+          : level_low * sqrtf(1.0f - share_);
+      if (gain > 0.0f) {
+        if (voice->gain == 0.0f) {
+          int32_t countdown = other.countdown + kShimmerDownStagger;
+          if (countdown > kShimmerDownHop) {
+            countdown -= kShimmerDownHop;
+          }
+          StartDownVoice(voice, ratio, countdown);
+          voice->gain = start ? gain : 0.0f;
+        }
+      }
+      if (gain > 0.0f || i == 0) {
+        voice->ratio = ratio;
+      }
+      voice->gain_target = gain;
+    }
+
+    float low_cut = kShimmerLowCut * ratio_low_ * (1.0f + share_);
+    CONSTRAIN(low_cut, kShimmerLowCutMin, kShimmerLowCutMax);
+    down->low_cut.set_f_q<stmlib::FREQUENCY_ACCURATE>(
+        low_cut / kShimmerSampleRate, 0.7071f);
+  }
+
+  // Once per block: splices and searches.
+  void UpdateDownVoices(int32_t block_size) {
+    for (int32_t i = 0; i < 2; ++i) {
+      DownVoice* voice = &down()->voices[i];
+      if (voice->gain == 0.0f && voice->gain_target == 0.0f) {
+        continue;
+      }
+      // A voice that started closer to its first splice than a search takes
+      // goes without one, as there would be too much to do in each block: its
+      // next head simply carries on from where the first one is.
+      const int32_t started = kShimmerSearchTime - voice->countdown;
+      if (voice->countdown <= 0) {
+        Splice(voice);
+      } else if (voice->searching || (started >= 0 && started < block_size)) {
+        SearchStep(voice, block_size);
+      }
+      voice->phase = 1.0f - static_cast<float>(voice->countdown) *
+          (1.0f / static_cast<float>(kShimmerDownHop));
+      voice->countdown -= block_size;
+    }
+  }
+
+  void Splice(DownVoice* voice) {
+    const int32_t playing = voice->newest;
+    const int32_t next = playing ^ 1;
+    const float ratio = voice->ratio;
+    float delay = voice->delay[playing] +
+        2.0f * static_cast<float>(voice->best_offset);
+    CONSTRAIN(
+        delay,
+        2.0f * static_cast<float>(MinDownDelay(ratio)),
+        2.0f * static_cast<float>(MaxDownDelay(ratio)));
+    if (voice->rate[next] != 1.0f - ratio) {
+      voice->lp.set_f(kShimmerImageLowPass * ratio / kShimmerSampleRate);
+    }
+    voice->delay[next] = delay;
+    voice->rate[next] = 1.0f - ratio;
+    voice->newest = next;
+    voice->countdown = kShimmerDownHop;
+    voice->searching = false;
+    voice->best_offset = 0;
+  }
+
+  // Part of the search for the next head's start point, a similar amount of
+  // work in each block: at most 14 comparisons of 96 samples. First every 4th
+  // point on every 8th sample, from the oldest to the newest, as the newest
+  // ones need samples that are only stored by then; then the 9 points around
+  // the best one, on every 2nd sample.
+  void SearchStep(DownVoice* voice, int32_t block_size) {
+    const int32_t size = static_cast<int32_t>(size_);
+    if (!voice->searching) {
+      // Where the head that is playing will be at the splice.
+      const int32_t playing = voice->newest;
+      const int32_t delay = static_cast<int32_t>(
+          0.5f * (voice->delay[playing] + voice->rate[playing] *
+              static_cast<float>(voice->countdown)));
+      voice->base = head_ + voice->countdown / 2 - delay;
+      if (voice->base < 0) {
+        voice->base += size;
+      } else if (voice->base >= size) {
+        voice->base -= size;
+      }
+      voice->offset = MaxDownDelay(voice->ratio) - delay;
+      voice->last_offset = MinDownDelay(voice->ratio) - delay;
+      voice->best_match = -1e30f;
+      voice->searching = true;
+      voice->refining = false;
+    }
+
+    int32_t step = kShimmerSearchStep;
+    int32_t stride = kShimmerCoarseStride;
+    int32_t count;
+    if (voice->countdown > kShimmerRefineTime) {
+      const int32_t blocks = (voice->countdown - kShimmerRefineTime +
+          block_size - 1) / block_size;
+      count = (voice->offset - voice->last_offset) /
+          (kShimmerSearchStep * blocks) + 1;
+    } else {
+      if (!voice->refining) {
+        voice->offset = voice->best_offset + kShimmerSearchStep;
+        voice->last_offset = voice->best_offset - kShimmerSearchStep;
+        voice->best_match = -1e30f;
+        voice->refining = true;
+      }
+      step = 1;
+      stride = kShimmerRefineStride;
+      count = kShimmerRefinePerBlock;
+    }
+    while (count-- && voice->offset >= voice->last_offset) {
+      int32_t start = voice->base - voice->offset;
+      if (start < 0) {
+        start += size;
+      } else if (start >= size) {
+        start -= size;
+      }
+      const float match = Match(
+          voice->base, start, kShimmerMatchSize / stride, stride);
+      // On a tie (silence) the most recent point wins.
+      if (match >= voice->best_match) {
+        voice->best_match = match;
+        voice->best_offset = voice->offset;
+      }
+      voice->offset -= step;
+    }
+  }
+
+  // How well |count| samples of the line from |b| on match those from |a|
+  // on: their correlation, squared with its sign kept, over the power of
+  // those from |b| on.
+  float Match(int32_t a, int32_t b, int32_t count, int32_t stride) const {
+    const int32_t size = static_cast<int32_t>(size_);
+    int64_t correlation = 0;
+    int64_t power = 0;
+    while (count > 0) {
+      // Up to where one of them reaches the end of the line.
+      int32_t n = (size - 1 - (a > b ? a : b)) / stride + 1;
+      if (n > count) {
+        n = count;
+      }
+      count -= n;
+      const int16_t* p = &line()[a];
+      const int16_t* q = &line()[b];
+      a += n * stride;
+      b += n * stride;
+      do {
+        const int32_t y = *q;
+        correlation += static_cast<int64_t>(*p * y);
+        power += static_cast<int64_t>(y * y);
+        p += stride;
+        q += stride;
+      } while (--n);
+      if (a >= size) {
+        a -= size;
+      }
+      if (b >= size) {
+        b -= size;
+      }
+    }
+    const float c = static_cast<float>(correlation);
+    return c * fabsf(c) / (static_cast<float>(power) + 1.0f);
+  }
+
+  // The down voices' sum, in the same units as the cloud's.
+  inline float ProcessDownVoices(float age, int32_t head) {
+    DownState* down = this->down();
+    float sum = 0.0f;
+    for (int32_t i = 0; i < 2; ++i) {
+      DownVoice* voice = &down->voices[i];
+      if (voice->gain == 0.0f && voice->gain_target == 0.0f) {
+        continue;
+      }
+      const int32_t newest = voice->newest;
+      const float x = Read(voice->delay[newest], age, head);
+      const float y = Read(voice->delay[newest ^ 1], age, head);
+      // Rising half of a Hann window; the other head gets 1 minus it.
+      const float w = stmlib::Interpolate(
+          lut_window, voice->phase, LUT_WINDOW_SIZE - 1);
+      voice->delay[0] += voice->rate[0];
+      voice->delay[1] += voice->rate[1];
+      voice->phase += 1.0f / static_cast<float>(kShimmerDownHop);
+      SLEW(voice->gain, voice->gain_target,
+           1.0f / (kShimmerSlewTime * kShimmerSampleRate));
+      sum += voice->gain * voice->lp.Process(y + (x - y) * w);
+    }
+    sum = down->low_cut.Process<stmlib::FILTER_MODE_HIGH_PASS>(sum);
+    return sum * (1.0f / kShimmerStoreScale);
+  }
+
   // Stores |x| and returns the two voices' shifted signals, added, at the
   // level of |x|.
   inline float Process(float x) {
     Write(x);
     SLEW(wet_, wet_target_, 1.0f / (kShimmerSlewTime * kShimmerSampleRate));
-    const bool update_gain =
-        (gain_counter_++ & (kShimmerGainUpdatePeriod - 1)) == 0;
-    // Where the grains read this sample, looked up once (see Read()).
+    // Where the voices read this sample, looked up once (see Read()).
     const float age = stored_now_ ? 0.0f : 1.0f;
     const int32_t head = head_;
-    const float voice_1 = ProcessVoice(0, update_gain, age, head);
-    float sum = voice_1 + ProcessVoice(1, update_gain, age, head);
-    ImageFilter* image_filter = this->image_filter();
-    if (image_filter->on || image_filter->mix > 0.0f) {
-      const float filtered = image_filter->lp.Process(sum);
-      SLEW(image_filter->mix, image_filter->on ? 1.0f : 0.0f,
-           1.0f / (kShimmerImageFadeTime * kShimmerSampleRate));
-      sum += image_filter->mix * (filtered - sum);
+    if (down_) {
+      return ProcessDownVoices(age, head);
     }
-    return sum;
+    const bool update_gain =
+        (gain_counter_++ & (kShimmerGainUpdatePeriod - 1)) == 0;
+    const float voice_1 = ProcessVoice(0, update_gain, age, head);
+    return voice_1 + ProcessVoice(1, update_gain, age, head);
   }
 
-  // Stores |x|, filtered and diffused, every other sample: the line is at
-  // half the sample rate (the low-pass keeps the input mostly below its
-  // 8 kHz limit).
+  // Stores |x|, filtered and (for the cloud) diffused, every other sample:
+  // the line is at half the sample rate (the low-pass keeps the input mostly
+  // below its 8 kHz limit).
   inline void Write(float x) {
     x = hp_.Process<stmlib::FILTER_MODE_HIGH_PASS>(x);
     x = lp_.Process(x);
-    x = Diffuse(x);
+    if (!down_) {
+      x = Diffuse(x);
+    }
     stored_now_ = !stored_now_;
     if (!stored_now_) {
       return;
@@ -716,26 +1097,14 @@ class ShimmerShifter {
         ? kShimmerLowPass * 2.0f / ratio
         : kShimmerLowPass;
     lp_.set_f(cutoff / kShimmerSampleRate);
-
-    // Shifting down, the low-pass against the images too. It starts from
-    // rest when it was fully faded out (and so not running).
-    ImageFilter* image_filter = this->image_filter();
-    const bool on = ratio < 1.0f;
-    if (on) {
-      if (image_filter->mix == 0.0f) {
-        image_filter->lp.Reset();
-      }
-      image_filter->lp.set_f(
-          kShimmerImageLowPass * ratio / kShimmerSampleRate);
-    }
-    image_filter->on = on;
   }
 
-  Voice* voices_;
+  Voice* voices_;  // or the down voices, see down()
   int32_t diffuser_head_;
   size_t size_;
   int32_t head_;
-  uint32_t gain_counter_;
+  uint8_t gain_counter_;  // only its lowest bits count
+  bool down_;  // the down voices are in use, not the cloud
 
   stmlib::Svf hp_;
   LowPass4 lp_;

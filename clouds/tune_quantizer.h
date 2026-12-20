@@ -11,9 +11,10 @@
 // step is kept until the knob moves past the edge by a small margin
 // (hysteresis).
 //
-// The Looping delay shimmer reads the knob through Blend() instead: there each
-// zone edge is the middle of a ramp along which the shimmer moves from one
-// step to the next as the knob turns, with flat stretches between the ramps.
+// The Looping delay shimmer reads the knob through Blend() instead: there the
+// shimmer moves from one step to the next along ramps as the knob turns, with
+// flat stretches at the steps. The ramps from 0 to +-12, where the shimmer
+// fades in, are the longest.
 //
 // No hardware dependencies, so it can be tested on a desktop.
 
@@ -24,10 +25,20 @@
 
 namespace clouds {
 
-// Width of each Blend() ramp, as a share of a zone (0.6 = 12 % of the knob's
-// travel). The flat stretches left at each step are 0.4 of a zone (8 % of the
-// travel), and 0.7 of a zone at both ends.
-const float kTuneBlendWidth = 0.6f;
+// Blend()'s layout, the same on both sides of noon, as distances from noon
+// in shares of the knob's whole travel:
+// - no shimmer up to kTuneBlendZero (8 % of the travel around noon);
+// - a ramp to +-12 at kTuneBlendOctave (18 %);
+// - +-12 up to kTuneBlendOctaveEnd (5.5 %);
+// - a ramp to +-24 at kTuneBlendTwoOctaves (12.5 %);
+// - +-24 from there to the end (10 %: the pot may not quite reach it).
+// The 0 and +-12 stretches stay inside Process()'s zones for those steps,
+// clear of its hysteresis, so a knob left there gives the same step when
+// freezing makes TUNE set the loop's speed instead (through Process()).
+const float kTuneBlendZero = 0.04f;
+const float kTuneBlendOctave = 0.22f;
+const float kTuneBlendOctaveEnd = 0.275f;
+const float kTuneBlendTwoOctaves = 0.4f;
 
 class TuneQuantizer {
  public:
@@ -60,14 +71,30 @@ class TuneQuantizer {
   // step above (12 semitones higher). Exactly 0 or 1 on the flat stretches,
   // so the steps stay pure. No hysteresis: it follows the knob.
   void Blend(float knob, float* low, float* blend) const {
-    // Step centres at 0 to kNumSteps - 1, zone edges halfway between.
-    const float x = knob * static_cast<float>(kNumSteps) - 0.5f;
+    const float d = knob - 0.5f;
+    const float a = d < 0.0f ? -d : d;
+    // Octaves from noon, 0 to 2: exactly 0, 1 or 2 on the flat stretches.
+    float octaves;
+    if (a <= kTuneBlendZero) {
+      octaves = 0.0f;
+    } else if (a < kTuneBlendOctave) {
+      octaves = (a - kTuneBlendZero) / (kTuneBlendOctave - kTuneBlendZero);
+    } else if (a <= kTuneBlendOctaveEnd) {
+      octaves = 1.0f;
+    } else if (a < kTuneBlendTwoOctaves) {
+      octaves = 1.0f + (a - kTuneBlendOctaveEnd) /
+          (kTuneBlendTwoOctaves - kTuneBlendOctaveEnd);
+    } else {
+      octaves = 2.0f;
+    }
+    // Steps 0 to kNumSteps - 1 (-24 to +24): the one at or below the knob,
+    // and how far it is towards the next one.
+    const float x = static_cast<float>(kNumSteps / 2) +
+        (d < 0.0f ? -octaves : octaves);
     int32_t step = static_cast<int32_t>(x);
     CONSTRAIN(step, 0, kNumSteps - 2);
-    float b = (x - static_cast<float>(step) - 0.5f) / kTuneBlendWidth + 0.5f;
-    CONSTRAIN(b, 0.0f, 1.0f);
     *low = Semitones(step);
-    *blend = b;
+    *blend = x - static_cast<float>(step);
   }
 
  private:
