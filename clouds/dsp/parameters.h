@@ -33,6 +33,16 @@
 
 namespace clouds {
 
+// Monsoon: how the Looping delay goes to a new delay time.
+enum DelayMove {
+  // Crossfades to it, which keeps the pitch of the echoes.
+  DELAY_MOVE_JUMP,
+  // Like DELAY_MOVE_JUMP, but lets a slide already under way arrive.
+  DELAY_MOVE_FINISH_SLIDE,
+  // Slides to it, like the head of a tape delay: the pitch bends.
+  DELAY_MOVE_SLIDE
+};
+
 struct Parameters {
   float position;
   float size;
@@ -47,6 +57,7 @@ struct Parameters {
   bool freeze;
   bool trigger;
   bool gate;
+  uint8_t delay_move;  // Monsoon: a DelayMove, in what was padding
   
   struct Granular {
     float overlap;

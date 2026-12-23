@@ -148,6 +148,11 @@ class GranularProcessor {
     return ping_pong_;
   }
 
+  // Monsoon: how the Looping delay goes to a new delay time.
+  inline void set_delay_move(DelayMove delay_move) {
+    parameters_.delay_move = delay_move;
+  }
+
   inline void set_playback_mode(PlaybackMode playback_mode) {
     playback_mode_ = playback_mode;
     if (block_float_) {

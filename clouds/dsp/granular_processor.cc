@@ -423,11 +423,7 @@ void GranularProcessor::Process(
       // the same time on both sides this is the mono delay of Clouds.
       // Ping-pong feeds back only the left output (see
       // LoopingSamplePlayer::Play()).
-      float apart = fabsf(looper_.current_delay() - looper_.current_delay_r())
-          / (kMonoTapsApart * sample_rate());
-      if (apart > 1.0f) {
-        apart = 1.0f;
-      }
+      const float apart = looper_.taps_apart(kMonoTapsApart * sample_rate());
       if (apart > 0.0f && (ping_pong_from < 1.0f || ping_pong_to < 1.0f)) {
         float amount = ping_pong_from;
         for (size_t i = 0; i < size; ++i) {

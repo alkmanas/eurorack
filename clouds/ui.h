@@ -128,8 +128,14 @@ class Ui {
   // of their own: the double press, or Write held at power-up for the
   // calibration. Poll() keeps them quiet until they are let go.
   volatile uint8_t held_for_gesture_;
+  // Monsoon: Looping delay, how long a slide of the delay times may still go
+  // on after Write was let go, in steps of 4 ms.
+  uint8_t slide_remaining_;
   // Delay clock LED: the last tick seen from the processor.
   uint16_t delay_clock_ticks_;
+  // Monsoon: POSITION and DENSITY when Write was pressed.
+  uint8_t write_position_;
+  uint8_t write_density_;
 
   DISALLOW_COPY_AND_ASSIGN(Ui);
 };

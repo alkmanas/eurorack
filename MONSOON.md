@@ -98,6 +98,17 @@ See them with `git log --author=Burns -- clouds`.
   both. STER sets the smear (the diffusion DENSITY used to set); its old job
   there, stereo to mono echoes and swapped sides, is gone. DENSITY is
   smoothed like POSITION in this mode (less than in the others).
+- Looping delay, changing a delay time (`clouds/dsp/looping_sample_player.h`):
+  it crossfades (40 ms) to a second playback position at the new time, again
+  and again while the slider moves, so the echoes keep their pitch. Hold Write
+  while moving POSITION or DENSITY to slide there instead, as Clouds does: the
+  pitch bends like a tape delay. A slide still under way when Write is let go
+  finishes. Movements under 0.2 % of the slider's travel do not jump; they are
+  made up slowly (3.5 cents at most). With a clock the times jump from one
+  multiple to the next, and a slider resting on the edge between two keeps the
+  one heard. They jump to a new tempo at its second pulse; pulses a few ms
+  early or late don't move them, and a swung clock gives its average. CV on
+  the delay times jumps too.
 - Looping delay, Write pressed briefly: ping-pong on or off (a 32 ms fade).
   The LEDs show it for 1.5 s: LEDs 1 and 4 green = ping-pong, LEDs 2 and 3
   green = normal. It is saved once left alone for 1.5 s (each save writes
@@ -106,12 +117,17 @@ See them with `git log --author=Burns -- clouds`.
   and the feedback is crossed, so every repeat changes sides: right after
   DENSITY's time, left after POSITION's time more, and so on. A sound in one
   input only, with the other one silent, gives echoes 6 dB quieter there
-  (the mono mix halves it). Holding Write still opens Save, but Load can't
-  be reached from Looping delay: load in Granular or Stretch, then step to
-  Looping delay with Write in the mode menu (Granular, Stretch, Looping
-  delay), which keeps the recording. Stepping back with Mode passes the
-  Resonestor, Oliverb and Spectral modes, which clear it. Saves made on
-  LED 2 switch to Looping delay by themselves.
+  (the mono mix halves it).
+- Looping delay, Write held: only slides the delay times (above). Letting go
+  after less than 1 s switches the ping-pong, unless POSITION or DENSITY moved
+  meanwhile; a tap under 0.3 s always does (their CV inputs may never rest).
+  Save and Load can't be reached from Looping delay. To save a recording made
+  there, step back to Stretch (Mode, once, in the mode menu) and hold Write;
+  to load one, load it in Granular or Stretch and step to Looping delay with
+  Write. Both keep the recording, except on LED 2, where entering or leaving
+  Looping delay clears it: recordings made there can't be saved any more.
+  Older saves made on LED 2 still load, and switch to Looping delay by
+  themselves.
 - Looping delay on LED 4 (one mono memory): the inputs are mixed (STER no
   longer picks one; a sound in one input, with the other one plugged in and
   silent, is 6 dB quieter). Both sides play the memory at their own times, and

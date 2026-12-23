@@ -28,6 +28,8 @@
 
 #include "clouds/ui.h"
 
+#include <cstdlib>
+
 #include "stmlib/system/system_clock.h"
 
 #include "clouds/dsp/granular_processor.h"
@@ -42,6 +44,16 @@ const uint8_t kModeAndWrite = (1 << SWITCH_MODE) | (1 << SWITCH_WRITE);
 // Monsoon: how long the LEDs show the ping-pong just switched, and how long
 // it must stay unchanged before it is saved (each save writes the flash).
 const uint32_t kPingPongDisplayDuration = 1500;
+// Monsoon: Looping delay. Held, Write makes the delay times slide when
+// POSITION or DENSITY move. Letting go then does not switch the ping-pong if
+// one of them has moved by more than kWriteMoved (out of 256). They include
+// their CV inputs, which may never rest, so a tap shorter than
+// kWriteTapDuration always switches it.
+const int32_t kWriteTapDuration = 300;
+const int32_t kWriteMoved = 2;
+// How long a slide may go on after Write was let go, in steps of 4 ms: enough
+// for it to arrive.
+const uint8_t kSlideRemaining = 1000 / 4;
 // How long the Freeze LED blinks on each delay clock tick, in ms (LEDs are
 // repainted once per ms). The processor stops ticking for periods under
 // 60 ms, so a blink never covers more than half a period.
@@ -65,6 +77,7 @@ void Ui::Init(
   held_for_gesture_ = 0;
   delay_clock_ticks_ = processor_->delay_clock_ticks();
   delay_flash_remaining_ = 0;
+  slide_remaining_ = 0;
 
   const State& state = settings_->state();
   
@@ -106,6 +119,10 @@ void Ui::Poll() {
               i == SWITCH_MODE ? SWITCH_WRITE : SWITCH_MODE)) {
         held_for_gesture_ |= kModeAndWrite;
       }
+      if (i == SWITCH_WRITE) {
+        write_position_ = cv_scaler_->adc_value(ADC_POSITION_POTENTIOMETER_CV);
+        write_density_ = cv_scaler_->adc_value(ADC_DENSITY_POTENTIOMETER_CV);
+      }
       queue_.AddEvent(CONTROL_SWITCH, i, 0);
       press_time_[i] = system_clock.milliseconds();
       long_press_time_[i] = system_clock.milliseconds();
@@ -146,6 +163,22 @@ void Ui::Poll() {
       press_time_[i] = 0;
     }
   }
+
+  // Monsoon: while Write is held the Looping delay times slide, otherwise
+  // they jump.
+  DelayMove delay_move = DELAY_MOVE_JUMP;
+  if (switches_.pressed(SWITCH_WRITE) &&
+      !(held_for_gesture_ & (1 << SWITCH_WRITE))) {
+    delay_move = DELAY_MOVE_SLIDE;
+    slide_remaining_ = kSlideRemaining;
+  } else if (slide_remaining_) {
+    delay_move = DELAY_MOVE_FINISH_SLIDE;
+    if ((system_clock.milliseconds() & 3) == 0) {
+      --slide_remaining_;
+    }
+  }
+  processor_->set_delay_move(delay_move);
+
   PaintLeds();
 }
 
@@ -364,6 +397,10 @@ void Ui::OnSwitchReleased(const Event& e) {
         CalibrateC1();
       } else if (mode_ == UI_MODE_CALIBRATION_2) {
         CalibrateC3();
+      } else if (e.data >= kLongPressDuration &&
+          processor_->playback_mode() == PLAYBACK_MODE_LOOPING_DELAY) {
+        // Monsoon: in Looping delay Write is held to slide the delay times
+        // (see Poll()), so holding it does nothing else: no Save.
       } else if (mode_ == UI_MODE_SAVE) {
         // Get pointers on data chunks to save.
         PersistentBlock blocks[4];
@@ -392,10 +429,18 @@ void Ui::OnSwitchReleased(const Event& e) {
         mode_ = UI_MODE_SAVE;
       } else if (processor_->playback_mode() == PLAYBACK_MODE_LOOPING_DELAY) {
         // Monsoon: in Looping delay a short press switches the ping-pong
-        // (saved once left alone, see DoEvents()). Saves are loaded from
-        // Granular or Stretch: Looping delay then keeps the recording.
-        processor_->set_ping_pong(!processor_->ping_pong());
-        mode_ = UI_MODE_PING_PONG;
+        // (saved once left alone, see DoEvents()), unless it was used to
+        // slide the delay times. Saves are loaded from Granular or Stretch:
+        // Looping delay then keeps the recording.
+        const int32_t position = cv_scaler_->adc_value(
+            ADC_POSITION_POTENTIOMETER_CV) - write_position_;
+        const int32_t density = cv_scaler_->adc_value(
+            ADC_DENSITY_POTENTIOMETER_CV) - write_density_;
+        if (e.data <= kWriteTapDuration ||
+            (abs(position) <= kWriteMoved && abs(density) <= kWriteMoved)) {
+          processor_->set_ping_pong(!processor_->ping_pong());
+          mode_ = UI_MODE_PING_PONG;
+        }
       } else {
         mode_ = UI_MODE_LOAD;
       }

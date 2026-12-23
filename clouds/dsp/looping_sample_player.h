@@ -32,6 +32,7 @@
 #include "stmlib/stmlib.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "stmlib/dsp/units.h"
 
@@ -61,6 +62,28 @@ const float kMaxClockPeriod = 16.0f;
 // make the delay jump back and forth with the timing jitter of the pulses.
 const float kClockFoldHysteresis = 0.98f;
 
+// Monsoon: length of the crossfade from one delay time to the next, in blocks
+// (1 ms each).
+const uint8_t kDelayFadeBlocks = 40;
+// The delay times jump once the knob has moved by this share of its travel,
+// so that its noise does not set off crossfades. With a clock, once the time
+// is off by what this many blocks make on the clock's period.
+const float kDelayKnobTolerance = 0.002f;
+const float kDelayClockTolerance = 3.0f;
+// Jitter expected from a clock that drives the jumps: this many blocks, plus
+// this share of its period.
+const int32_t kClockJitterBlocks = 6;
+const float kClockJitter = 0.02f;
+// What is left below that is made up slowly: at most this many samples per
+// sample, which detunes the echoes by 3.5 cents at most.
+const float kDelayCreep = 0.002f;
+// Jumps shorter than this (in ms) are between two signals that are partly in
+// step, low notes above all: the crossfade then leans towards gains that add
+// up to 1, so that the level does not swell.
+const float kDelayFadeFarJump = 5.0f;
+// Share of the distance a slide covers in each sample.
+const float kDelaySlide = 0.0005f;
+
 using namespace stmlib;
 
 class LoopingSamplePlayer {
@@ -83,6 +106,12 @@ class LoopingSamplePlayer {
     tap_counting_ = false;
     sample_rate_khz_ = static_cast<uint8_t>(sample_rate / 1000.0f);
     clock_folds_ = 0;
+    clock_odd_ = 0;
+    fade_blocks_ = 0;
+    fade_ = false;
+    fade_r_ = false;
+    slide_ = false;
+    slide_r_ = false;
     synchronized_ = false;
     tail_duration_ = 1.0f;
     loop_restarted_ = false;
@@ -90,11 +119,24 @@ class LoopingSamplePlayer {
 
   inline bool synchronized() const { return synchronized_; }
 
-  // Delay time actually heard right now on the left, in samples (glides to
-  // the target).
+  // Delay time actually heard right now on the left, in samples (during a
+  // crossfade, the one that fades in).
   inline float current_delay() const { return current_delay_; }
-  // Monsoon: the same on the right.
-  inline float current_delay_r() const { return current_delay_r_; }
+
+  // Monsoon: how far apart the delay times heard on the two sides are: from 0
+  // for the same time to 1 for |range| samples or more. Follows a crossfade.
+  float taps_apart(float range) const {
+    float apart = Apart(current_delay_, current_delay_r_, range);
+    if (fade_blocks_) {
+      const float from = Apart(
+          fade_ ? tail_start_ : current_delay_,
+          fade_r_ ? tail_start_r_ : current_delay_r_,
+          range);
+      apart += (from - apart) * static_cast<float>(fade_blocks_) /
+          static_cast<float>(kDelayFadeBlocks);
+    }
+    return apart;
+  }
 
   // True if the frozen loop restarted during the last Play().
   inline bool loop_restarted() const { return loop_restarted_; }
@@ -108,6 +150,11 @@ class LoopingSamplePlayer {
   // right after DENSITY's time, left after POSITION's more, and so on.
   // |ping_pong_from| and |ping_pong_to|: how much of that, at the start and
   // the end of the block (0 to 1, a fade when they differ).
+  //
+  // Going to a new delay time crossfades to a second playback position, again
+  // and again while the knob moves, so the pitch of the echoes stays. With
+  // |parameters.delay_move| the one position slides there instead, which is
+  // what Clouds does.
   template<Resolution resolution>
   void Play(
       const AudioBuffer<resolution>* buffer,
@@ -137,8 +184,15 @@ class LoopingSamplePlayer {
       synchronized_ = false;
       tap_counting_ = false;
     }
+    // Monsoon: while the delay times jump the tempo is worked out at each
+    // pulse, otherwise (frozen too) it is smoothed in every block.
+    const bool track_tempo =
+        !parameters.freeze && parameters.delay_move != DELAY_MOVE_SLIDE;
     if (parameters.trigger) {
       if (tap_counting_ && tap_delay_counter_ > 128) {
+        if (track_tempo) {
+          smoothed_tap_delay_ = TrackTempo(tap_delay_counter_, size);
+        }
         synchronized_ = true;
         tap_delay_ = tap_delay_counter_;
         loop_reset_ = phase_;
@@ -150,20 +204,18 @@ class LoopingSamplePlayer {
 
     float clock_period = 0.0f;
     if (synchronized_) {
-      smoothed_tap_delay_ += 0.01f * (tap_delay_ - smoothed_tap_delay_);
-      // Monsoon: the line above truncates, so rising to the period this
-      // settled up to 99 samples (3 ms) short of it: every repeat came a
-      // little early. From above it already settled exactly.
-      if (smoothed_tap_delay_ < tap_delay_) {
-        ++smoothed_tap_delay_;
+      if (!track_tempo) {
+        smoothed_tap_delay_ += 0.01f * (tap_delay_ - smoothed_tap_delay_);
+        // Monsoon: the line above truncates, so rising to the period this
+        // settled up to 99 samples (3 ms) short of it: every repeat came a
+        // little early. From above it already settled exactly.
+        if (smoothed_tap_delay_ < tap_delay_) {
+          ++smoothed_tap_delay_;
+        }
       }
       clock_period = FoldClockPeriod(max_delay);
     }
 
-    const float target_delay = DelayTime(
-        parameters.position, max_delay, clock_period);
-    const float target_delay_r = DelayTime(
-        parameters.density, max_delay, clock_period);
     const AudioBuffer<resolution>& buffer_r = buffer[num_channels_ - 1];
 
     if (!parameters.freeze) {
@@ -172,40 +224,104 @@ class LoopingSamplePlayer {
           (ping_pong_to - ping_pong_from) / static_cast<float>(size);
       const bool chain = num_channels_ == 1 &&
           (ping_pong_from > 0.0f || ping_pong_to > 0.0f);
-      while (size--) {
-        float error = (target_delay - current_delay_);
-        float delay = current_delay_ + 0.0005f * error;
-        current_delay_ = delay;
-        current_delay_r_ += 0.0005f * (target_delay_r - current_delay_r_);
-        const int32_t head = (buffer->head() - 4 - size + buffer->size()) << 12;
-        const int32_t delay_int = head -
-            static_cast<int32_t>(delay * 4096.0f);
-        const int32_t delay_int_r = head -
-            static_cast<int32_t>(current_delay_r_ * 4096.0f);
 
-        float l;
-        if (chain) {
-          ping_pong += ping_pong_increment;
-          float chained = delay + current_delay_r_;
-          if (chained > max_delay) {
-            chained = max_delay;
-          }
-          const int32_t chained_int = head -
-              static_cast<int32_t>(chained * 4096.0f);
-          l = buffer[0].ReadHermite((chained_int >> 12), chained_int << 4);
-          if (ping_pong < 1.0f) {
-            const float unchained = buffer[0].ReadHermite(
-                (delay_int >> 12), delay_int << 4);
-            l = unchained + ping_pong * (l - unchained);
-          }
-        } else {
-          l = buffer[0].ReadHermite((delay_int >> 12), delay_int << 4);
+      const DelayMove move = static_cast<DelayMove>(parameters.delay_move);
+      float tolerance, tolerance_r;
+      const float target_delay = DelayTime(
+          parameters.position, max_delay, clock_period, size, move,
+          current_delay_, &tolerance);
+      const float target_delay_r = DelayTime(
+          parameters.density, max_delay, clock_period, size, move,
+          current_delay_r_, &tolerance_r);
+      const bool moved = fabsf(target_delay - current_delay_) > tolerance;
+      const bool moved_r =
+          fabsf(target_delay_r - current_delay_r_) > tolerance_r;
+      slide_ = Slide(move, moved, slide_);
+      slide_r_ = Slide(move, moved_r, slide_r_);
+
+      const bool jump = moved && !slide_;
+      const bool jump_r = moved_r && !slide_r_;
+      if (fade_blocks_ == 0 && (jump || jump_r)) {
+        fade_ = jump;
+        fade_r_ = jump_r;
+        if (jump) {
+          tail_start_ = current_delay_;
+          current_delay_ = target_delay;
         }
-        *out++ = l;
-        *out++ = buffer_r.ReadHermite((delay_int_r >> 12), delay_int_r << 4);
+        if (jump_r) {
+          tail_start_r_ = current_delay_r_;
+          current_delay_r_ = target_delay_r;
+        }
+        fade_blocks_ = kDelayFadeBlocks;
       }
+
+      // Gains of the positions that fade in and out.
+      float gain_in = 1.0f;
+      float gain_out = 0.0f;
+      float gain_in_increment = 0.0f;
+      float gain_out_increment = 0.0f;
+      if (fade_blocks_) {
+        float far = std::max(
+            fade_ ? fabsf(current_delay_ - tail_start_) : 0.0f,
+            fade_r_ ? fabsf(current_delay_r_ - tail_start_r_) : 0.0f);
+        far /= kDelayFadeFarJump * static_cast<float>(sample_rate_khz_);
+        if (far > 1.0f) {
+          far = 1.0f;
+        }
+        FadeGains(fade_blocks_, far, &gain_in, &gain_out);
+        --fade_blocks_;
+        float gain_in_to, gain_out_to;
+        FadeGains(fade_blocks_, far, &gain_in_to, &gain_out_to);
+        const float scale = 1.0f / static_cast<float>(size);
+        gain_in_increment = (gain_in_to - gain_in) * scale;
+        gain_out_increment = (gain_out_to - gain_out) * scale;
+      } else {
+        fade_ = false;
+        fade_r_ = false;
+      }
+
+      const float slide = slide_ ? kDelaySlide : 0.0f;
+      const float slide_r = slide_r_ ? kDelaySlide : 0.0f;
+      const float creep = slide_ ? 0.0f : Creep(target_delay - current_delay_);
+      const float creep_r =
+          slide_r_ ? 0.0f : Creep(target_delay_r - current_delay_r_);
+      // Added up apart from the delay times, of which they are too small a
+      // part to be added to them in every sample.
+      float crept = 0.0f;
+      float crept_r = 0.0f;
+
+      while (size--) {
+        current_delay_ += slide * (target_delay - current_delay_);
+        current_delay_r_ += slide_r * (target_delay_r - current_delay_r_);
+        crept += creep;
+        crept_r += creep_r;
+        const float delay = current_delay_ + crept;
+        const float delay_r = current_delay_r_ + crept_r;
+        const int32_t head = (buffer->head() - 4 - size + buffer->size()) << 12;
+
+        ping_pong += ping_pong_increment;
+        float l = ReadLeft(
+            buffer[0], head, delay, delay_r, chain, ping_pong, max_delay);
+        float r = Read(buffer_r, head, delay_r);
+        if (fade_ || (chain && fade_r_)) {
+          l = l * gain_in + gain_out * ReadLeft(
+              buffer[0], head,
+              fade_ ? tail_start_ : delay, fade_r_ ? tail_start_r_ : delay_r,
+              chain, ping_pong, max_delay);
+        }
+        if (fade_r_) {
+          r = r * gain_in + gain_out * Read(buffer_r, head, tail_start_r_);
+        }
+        gain_in += gain_in_increment;
+        gain_out += gain_out_increment;
+        *out++ = l;
+        *out++ = r;
+      }
+      current_delay_ += crept;
+      current_delay_r_ += crept_r;
       phase_ = 0.0f;
     } else {
+      fade_blocks_ = 0;  // |tail_start_| serves the loop now
       const float d = parameters.size;
       const float loop_duration = synchronized_
           ? ClockMultiple(d, max_delay, clock_period)
@@ -291,11 +407,111 @@ class LoopingSamplePlayer {
 
   // Monsoon: a delay time from a knob (POSITION or DENSITY), in samples:
   // from 0 to the whole memory, or with a clock a multiple or division of
-  // its period.
-  float DelayTime(float knob, int32_t max_delay, float clock_period) const {
-    return synchronized_
-        ? ClockMultiple(knob, max_delay, clock_period)
-        : knob * knob * max_delay;
+  // its period. |tolerance|: how far from it the time |heard| may be without
+  // a jump.
+  float DelayTime(
+      float knob,
+      int32_t max_delay,
+      float clock_period,
+      size_t size,
+      DelayMove move,
+      float heard,
+      float* tolerance) const {
+    const float min_tolerance = 4.0f;
+    if (!synchronized_) {
+      *tolerance = min_tolerance +
+          2.0f * kDelayKnobTolerance * knob * max_delay;
+      return knob * knob * max_delay;
+    }
+    const float jitter = kDelayClockTolerance * static_cast<float>(size) /
+        static_cast<float>(smoothed_tap_delay_);
+    const float time = ClockMultiple(knob, max_delay, clock_period);
+    *tolerance = min_tolerance + jitter * time;
+    if (move != DELAY_MOVE_SLIDE && fabsf(time - heard) > *tolerance) {
+      // A knob resting on the edge between two multiples: its noise would
+      // jump back and forth between them, so the one heard is kept.
+      for (int32_t i = -1; i <= 1; i += 2) {
+        const float next = ClockMultiple(
+            knob + static_cast<float>(i) * kDelayKnobTolerance,
+            max_delay, clock_period);
+        const float next_tolerance = min_tolerance + jitter * next;
+        if (fabsf(next - heard) <= next_tolerance) {
+          *tolerance = next_tolerance;
+          return next;
+        }
+      }
+    }
+    return time;
+  }
+
+  // Monsoon: whether a side slides to its delay time. A slide starts when the
+  // time has |moved|, not just because it may (the little that is left to
+  // make up would bend the pitch), and then lasts as long as it may.
+  static bool Slide(DelayMove move, bool moved, bool sliding) {
+    return move == DELAY_MOVE_SLIDE
+        ? moved || sliding
+        : move == DELAY_MOVE_FINISH_SLIDE && moved && sliding;
+  }
+
+  // Monsoon: part of taps_apart().
+  static float Apart(float delay, float delay_r, float range) {
+    const float apart = fabsf(delay - delay_r) / range;
+    return apart > 1.0f ? 1.0f : apart;
+  }
+
+  // Monsoon: gains for the crossfade, |blocks_left| before its end. For a
+  // |far| jump (1) the two signals are unrelated, so these are a quarter of a
+  // sine and of a cosine, which keep the sum of the powers. For a close one
+  // (towards 0) they are in step, so these are their squares, which add up
+  // to 1.
+  static void FadeGains(
+      uint8_t blocks_left, float far, float* in, float* out) {
+    const float phase = 0.25f - 0.25f * static_cast<float>(blocks_left) /
+        static_cast<float>(kDelayFadeBlocks);
+    const float s = Interpolate(lut_sin, phase, 1024.0f);
+    const float c = Interpolate(lut_sin, phase + 0.25f, 1024.0f);
+    *in = s * (s + far * (1.0f - s));
+    *out = c * (c + far * (1.0f - c));
+  }
+
+  // Monsoon: how much of a small |error| to make up in each sample.
+  static float Creep(float error) {
+    float creep = kDelaySlide * error;
+    CONSTRAIN(creep, -kDelayCreep, kDelayCreep);
+    return creep;
+  }
+
+  template<Resolution resolution>
+  static inline float Read(
+      const AudioBuffer<resolution>& buffer, int32_t head, float delay) {
+    const int32_t position = head - static_cast<int32_t>(delay * 4096.0f);
+    return buffer.ReadHermite((position >> 12), position << 4);
+  }
+
+  // Monsoon: the left side. |chain|: the mono ping-pong (see Play()), by
+  // |ping_pong|.
+  template<Resolution resolution>
+  static inline float ReadLeft(
+      const AudioBuffer<resolution>& buffer,
+      int32_t head,
+      float delay,
+      float delay_r,
+      bool chain,
+      float ping_pong,
+      int32_t max_delay) {
+    if (!chain) {
+      return Read(buffer, head, delay);
+    }
+    float chained = delay + delay_r;
+    if (chained > max_delay) {
+      chained = max_delay;
+    }
+    float l = Read(buffer, head, chained);
+    if (ping_pong < 1.0f) {
+      const float unchained = Read(buffer, head, delay);
+      l = unchained + ping_pong * (l - unchained);
+    }
+    return l;
   }
 
   // Monsoon: where a frozen loop starts, from a knob (POSITION or DENSITY).
@@ -306,6 +522,33 @@ class LoopingSamplePlayer {
       loop_point = max_delay - loop_duration;
     }
     return loop_point;
+  }
+
+  // Monsoon: the clock's period, from the |period| that a pulse just ended
+  // and the one before it (|tap_delay_|). Following each of them would make
+  // the delay times jump with the jitter of the pulses.
+  int32_t TrackTempo(int32_t period, int32_t block_size) {
+    const int32_t tracked = smoothed_tap_delay_;
+    const int32_t error = period - tracked;
+    const int32_t jitter = kClockJitterBlocks * block_size +
+        static_cast<int32_t>(kClockJitter * static_cast<float>(tracked));
+    clock_odd_ <<= 1;
+    if (!synchronized_ || (std::abs(period - tap_delay_) <= block_size &&
+        std::abs(error) > block_size)) {
+      // The first period, or twice the same one: a new tempo.
+      return period;
+    } else if (std::abs(error) <= jitter) {
+      // Rounded up, to settle exactly.
+      return tracked + (error + (error > 0 ? 3 : -3)) / 4;
+    } else if (std::abs(tap_delay_ - tracked) <= jitter &&
+        !(clock_odd_ & 4)) {
+      // One odd pulse, or the first one at a new tempo: the next one tells.
+      clock_odd_ |= 1;
+      return tracked;
+    } else {
+      // Long and short periods in turn: a swung clock.
+      return (period + tap_delay_) / 2;
+    }
   }
 
   // Monsoon: the clock period, divided by 2, 4, ... until it fits in the
@@ -329,6 +572,8 @@ class LoopingSamplePlayer {
 
   float loop_point_;
   float loop_point_r_;  // Monsoon: the right channel's (DENSITY)
+  // What fades out at the start of a frozen loop. Monsoon: or, when not
+  // frozen, the delay time that fades out (for |fade_blocks_| more blocks).
   float tail_start_r_;  // Monsoon: the right channel's
   float loop_duration_;
   float tail_start_;
@@ -340,9 +585,16 @@ class LoopingSamplePlayer {
   bool synchronized_ : 1;
   bool loop_restarted_ : 1;
   bool tap_counting_ : 1;  // Monsoon: a pulse started the count
-  uint8_t clock_folds_;  // Monsoon: times the clock was divided by 2
-  uint8_t num_channels_;
-  uint8_t sample_rate_khz_;  // Monsoon: the processing rate, 32 or 16
+  // Monsoon: which sides crossfade to a new delay time, and which slide.
+  bool fade_ : 1;
+  bool fade_r_ : 1;
+  bool slide_ : 1;
+  bool slide_r_ : 1;
+  uint8_t clock_folds_ : 4;  // Monsoon: times the clock was divided by 2
+  uint8_t clock_odd_ : 4;  // Monsoon: which of the last pulses did not fit
+  uint8_t fade_blocks_;  // Monsoon: left in the crossfade
+  uint8_t num_channels_ : 2;
+  uint8_t sample_rate_khz_ : 6;  // Monsoon: the processing rate, 32 or 16
 
   int32_t tap_delay_;
   int32_t smoothed_tap_delay_;
