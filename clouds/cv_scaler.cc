@@ -72,6 +72,7 @@ CvTransformation CvScaler::transformations_[ADC_CHANNEL_LAST] = {
 void CvScaler::Init(CalibrationData* calibration_data) {
   adc_.Init();
   gate_input_.Init();
+  link_.Init();
   calibration_data_ = calibration_data;
   fill(&smoothed_adc_value_[0], &smoothed_adc_value_[ADC_CHANNEL_LAST], 0.0f);
   note_ = 0.0f;
@@ -179,8 +180,10 @@ void CvScaler::Read(Parameters* parameters, bool density_is_delay_time) {
     previous_trigger_[i] = previous_trigger_[i + 1];
     previous_gate_[i] = previous_gate_[i + 1];
   }
-  previous_trigger_[kAdcLatency - 1] = gate_input_.trigger_rising_edge();
-  previous_gate_[kAdcLatency - 1] = gate_input_.gate();
+  // Rack Link: one trigger a beat with the link, otherwise the jack as it is.
+  link_.Process(gate_input_.trigger());
+  previous_trigger_[kAdcLatency - 1] = link_.trigger();
+  previous_gate_[kAdcLatency - 1] = link_.gate();
   
   adc_.Convert();
 }

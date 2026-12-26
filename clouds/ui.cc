@@ -77,6 +77,8 @@ void Ui::Init(
   held_for_gesture_ = 0;
   delay_clock_ticks_ = processor_->delay_clock_ticks();
   delay_flash_remaining_ = 0;
+  linked_ = false;
+  link_light_remaining_ = 0;
   slide_remaining_ = 0;
 
   const State& state = settings_->state();
@@ -285,6 +287,18 @@ void Ui::PaintLeds() {
       
     default:
       break;
+  }
+
+  // Rack Link: the four LEDs green for a second when the link is found.
+  const bool linked = cv_scaler_->linked();
+  if (linked && !linked_) link_light_remaining_ = 1000;
+  linked_ = linked;
+  if (link_light_remaining_) {
+    --link_light_remaining_;
+    if (mode_ == UI_MODE_VU_METER || mode_ == UI_MODE_BLEND_METER ||
+       mode_ == UI_MODE_SPLASH) {
+      for (uint8_t i = 0; i < 4; ++i) leds_.set_status(i, 0, 255);
+    }
   }
 
   // Delay clock: in Looping delay mode, the Freeze LED blinks once per delay

@@ -34,6 +34,7 @@
 #include "clouds/settings.h"
 #include "clouds/drivers/adc.h"
 #include "clouds/drivers/gate_input.h"
+#include "clouds/link_clock.h"
 #include "clouds/dsp/parameters.h"
 #include "clouds/tune_quantizer.h"
 
@@ -83,6 +84,9 @@ class CvScaler {
     return adc_.value(index) >> 8;
   }
   
+  // Rack Link: the TRIG jack gets the instrument's shared clock (link_clock.h).
+  inline bool linked() const { return link_.locked(); }
+
   inline bool gate(size_t index) const {
     return index == 0 ? gate_input_.freeze() : gate_input_.trigger();
   }
@@ -97,6 +101,7 @@ class CvScaler {
   
   Adc adc_;
   GateInput gate_input_;
+  LinkClock link_;
   CalibrationData* calibration_data_;
   
   float smoothed_adc_value_[ADC_CHANNEL_LAST];

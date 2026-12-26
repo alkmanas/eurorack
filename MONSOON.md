@@ -159,6 +159,19 @@ See them with `git log --author=Burns -- clouds`.
   one or two Mode or Write presses. Write held at power-up (calibration) is
   handled the same way: holding it past 2.5 s used to do the first
   calibration step by itself.
+- Rack Link on the TRIG jack (`clouds/link_clock.h`, `racklink.c`, `racklink.h`:
+  copies of the files in `shared/racklink` of the Custom_eurorack repo; change
+  them there). The link is a 24-pulses-a-beat clock whose pulse widths carry
+  the instrument's key and scene. Once a whole frame has come in (two to four
+  beats), the four LEDs light up together for a second and TRIG gives one
+  trigger a beat, on the beat, in every mode, with a gate of 6 ms. Until then,
+  and with any other clock or gate, the jack works as before: every pulse
+  counts, so the delay follows the fast clock for those first beats.
+  A stop keeps the link. After the link, another clock with over 126 ms
+  between pulses is taken at its second pulse, a faster one after 168 pulses
+  at most.
+  The key and scene are received (`LinkClock::state()`) but nothing uses them
+  yet.
 - Looping delay clock input (`clouds/dsp/looping_sample_player.h`): a clock
   slower than the delay memory used to make the delay jump on every pulse
   (upstream measured it as its period minus the memory). Now the whole period
@@ -299,7 +312,7 @@ openocd -f interface/stlink.cfg -f target/stm32f4x.cfg \
   layout. `make app` now deletes the `.d` files before each build to avoid
   this; if you call `clouds/makefile` directly, run `make clean` after
   changing includes.
-- RAM is almost full (1440 bytes left for the stack). Put large new state
+- RAM is almost full (about 1400 bytes left for the stack). Put large new state
   in the processor's workspace (see the shimmer in
   `GranularProcessor::Prepare`), not in class members or on the stack. The
   level meter and the debug port sit in the CCM (`clouds/clouds.cc`) to make

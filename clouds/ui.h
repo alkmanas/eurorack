@@ -124,6 +124,8 @@ class Ui {
   // Delay clock LED: how many more milliseconds the Freeze LED stays
   // inverted.
   uint8_t delay_flash_remaining_;
+  bool linked_;  // Rack Link: as last painted
+  uint16_t link_light_remaining_;  // ms
   // Monsoon: Mode and Write (as bits, 1 << SwitchIndex) held for a gesture
   // of their own: the double press, or Write held at power-up for the
   // calibration. Poll() keeps them quiet until they are let go.
