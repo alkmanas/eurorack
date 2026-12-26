@@ -41,9 +41,12 @@ using namespace stmlib;
 
 GranularProcessor processor;
 Codec codec;
-DebugPort debug_port;
 CvScaler cv_scaler;
-Meter meter;
+// Monsoon: these two in the CCM, to leave the RAM's last bytes to the stack.
+// Init() sets all of the meter before the codec starts (the CCM is not
+// cleared at reset); the debug port holds nothing.
+DebugPort debug_port __attribute__ ((section (".ccmdata")));
+Meter meter __attribute__ ((section (".ccmdata")));
 Settings settings;
 Ui ui;
 

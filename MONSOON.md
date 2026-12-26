@@ -106,9 +106,9 @@ See them with `git log --author=Burns -- clouds`.
   finishes. Movements under 0.2 % of the slider's travel do not jump; they are
   made up slowly (3.5 cents at most). With a clock the times jump from one
   multiple to the next, and a slider resting on the edge between two keeps the
-  one heard. They jump to a new tempo at its second pulse; pulses a few ms
-  early or late don't move them, and a swung clock gives its average. CV on
-  the delay times jumps too.
+  one heard, with Write held too. They jump to a new tempo at its second pulse
+  (with Write held they slide to it); pulses a few ms early or late don't move
+  them, and a swung clock gives its average. CV on the delay times jumps too.
 - Looping delay, Write pressed briefly: ping-pong on or off (a 32 ms fade).
   The LEDs show it for 1.5 s: LEDs 1 and 4 green = ping-pong, LEDs 2 and 3
   green = normal. It is saved once left alone for 1.5 s (each save writes
@@ -168,6 +168,21 @@ See them with `git log --author=Burns -- clouds`.
   Sync starts on the second pulse and ends after two periods without one (at
   least the longest delay). The synced delay also settles on the clock period
   now, where it used to stop up to 3 ms short.
+  The period can only be counted in whole 1 ms blocks, so a steady clock reads
+  a block long or short now and then, and a real clock jitters as well. Each
+  reading used to move the delay times a little, which bent the echoes' pitch:
+  up to 3.5 cents at every pulse, and with Write held 20 to 60 cents with a
+  steady clock and hundreds with a jittery one. Now the tempo is worked out at
+  each pulse whatever Write and Freeze do, and what is left of its corrections
+  is made up over about a second, never faster than 3.5 cents. A slide (Write
+  held) goes on until it is within half a sample, then that takes over. With
+  a clock the distance left is kept apart from the delay time and the read
+  positions are worked out in fixed point: at long delays (LED 4) a float
+  cannot hold the small steps, which moved in steps of 13.6 cents and stopped
+  up to 8 samples short. On the computer (the Typhoon's
+  `devtools/compare/clock_monsoon.cc`), once locked, Write held or not: at most
+  about 2 cents of bend with a steady clock and 4 with +-2 ms of jitter, and on
+  average within 0.2 ms of the clock. Without a clock nothing changed.
 
 ## Toolchain
 
@@ -284,6 +299,9 @@ openocd -f interface/stlink.cfg -f target/stm32f4x.cfg \
   layout. `make app` now deletes the `.d` files before each build to avoid
   this; if you call `clouds/makefile` directly, run `make clean` after
   changing includes.
-- RAM is almost full (about 1.5 KB left for the stack). Put large new state
+- RAM is almost full (1440 bytes left for the stack). Put large new state
   in the processor's workspace (see the shimmer in
-  `GranularProcessor::Prepare`), not in class members or on the stack.
+  `GranularProcessor::Prepare`), not in class members or on the stack. The
+  level meter and the debug port sit in the CCM (`clouds/clouds.cc`) to make
+  room for the delay's clock state; 96 bytes of it are left. The CCM is not
+  cleared at reset and DMA cannot reach it.
