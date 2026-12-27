@@ -18,6 +18,8 @@ int rl_tx_next(rl_tx *t, const rl_state *s)
   if (t->pos == 0) {
     uint32_t v = ((uint32_t)RL_VERSION << 16) | ((uint32_t)(s->root & 15) << 12) | ((uint32_t)(s->scale & 15) << 8) |
                  ((uint32_t)(s->degree & 7) << 5) | ((uint32_t)(s->scene & 15) << 1) | (s->run & 1);
+    t->notes = s->scale >= RL_USER_SCALE && !t->notes;
+    if (t->notes) v = ((uint32_t)RL_VERSION_NOTES << 16) | ((uint32_t)(s->scale & 15) << 12) | (s->notes & 0xFFF);
     v = (v << 12) | crc12(v);
     t->hi = 0x7E;                            /* the first 25 bits: start, groups 1-3 */
     t->lo = 0;                               /* the last 23: groups 4-6, 01010 */
@@ -33,8 +35,15 @@ int rl_tx_next(rl_tx *t, const rl_state *s)
 int rl_rx_rise(rl_rx *r, rl_state *out)
 {
   if (r->wait && --r->wait == 0) {
-    *out = r->next;
-    return 1;
+    if (!r->notes) {
+      r->next.notes = out->notes;
+      r->next.notes_scale = out->notes_scale;
+      *out = r->next;
+      return 1;
+    }
+    out->notes = r->next.notes;
+    out->notes_scale = r->next.notes_scale;
+    return 2;
   }
   return 0;
 }
@@ -66,7 +75,15 @@ void rl_rx_fall(rl_rx *r, int bit)
   if (++r->count > 36) {
     uint32_t v = r->bits >> 12;
     r->count = 0;
-    if ((r->bits & 0xFFF) != crc12(v) || (v >> 16) != RL_VERSION || ((v >> 12) & 15) > 11) return;
+    if ((r->bits & 0xFFF) != crc12(v)) return;
+    r->notes = (v >> 16) == RL_VERSION_NOTES;
+    if (r->notes) {
+      r->next.notes = (uint16_t)(v & 0xFFF);
+      r->next.notes_scale = (uint8_t)((v >> 12) & 15);
+      r->wait = 6;
+      return;
+    }
+    if ((v >> 16) != RL_VERSION || ((v >> 12) & 15) > 11) return;
     r->next.root = (uint8_t)((v >> 12) & 15);
     r->next.scale = (uint8_t)((v >> 8) & 15);
     r->next.degree = (uint8_t)((v >> 5) & 7);
