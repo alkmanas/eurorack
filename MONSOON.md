@@ -196,6 +196,14 @@ See them with `git log --author=Burns -- clouds`.
   `devtools/compare/clock_monsoon.cc`), once locked, Write held or not: at most
   about 2 cents of bend with a steady clock and 4 with +-2 ms of jitter, and on
   average within 0.2 ms of the clock. Without a clock nothing changed.
+  Frozen, a beat that falls within the 64 samples of the loop's own restart no
+  longer starts it a second time: that cut its crossfade off and clicked
+  (2026-12-31; Clouds does it too).
+  Going in and out of Freeze, and turning a frozen loop round, what was playing
+  goes on for 64 samples and fades out under the new, instead of a jump; a loop
+  in reverse fades out backwards at its restart. Tested on the computer
+  (`shared/racklink/test_freeze.cc` of the superproject), not yet flashed. A Freeze shorter
+  than 8 ms still clicks when its recording comes round, as in Clouds.
 
 ## Toolchain
 

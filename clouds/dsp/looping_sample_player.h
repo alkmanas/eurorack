@@ -124,6 +124,13 @@ class LoopingSamplePlayer {
     synchronized_ = false;
     tail_duration_ = 1.0f;
     loop_restarted_ = false;
+    frozen_ = false;
+    was_reverse_ = false;
+    entering_ = false;
+    old_left_ = 0;
+    step_left_ = 0;
+    last_[0] = last_[1] = 0.0f;
+    step_[0] = step_[1] = 0.0f;
   }
 
   inline bool synchronized() const { return synchronized_; }
@@ -177,6 +184,95 @@ class LoopingSamplePlayer {
       float ping_pong_from,
       float ping_pong_to,
       float* out, size_t size) {
+    // Going in and out of FREEZE, or turning a frozen loop round, used to jump
+    // from one place in the memory to another. Now what was playing goes on
+    // for kCrossfadeDuration samples and fades out under the new.
+    const bool reverse = parameters.granular.reverse;
+    bool cut_short = false;
+    entering_ = false;
+    if (parameters.freeze != frozen_ || (frozen_ && reverse != was_reverse_)) {
+      // A fade that this one interrupts leaves a step: see below.
+      cut_short = old_left_ != 0 ||
+          (frozen_ ? phase_ < tail_duration_ : fade_blocks_ != 0);
+      KeepOld(parameters, buffer->size() - kCrossfadeDuration, ping_pong_from);
+    }
+    PlayNew(buffer, parameters, ping_pong_from, ping_pong_to, out, size);
+    frozen_ = parameters.freeze;
+    was_reverse_ = reverse;
+
+    if (old_left_) {
+      const AudioBuffer<resolution>& buffer_r = buffer[num_channels_ - 1];
+      // The old place is counted from the head, which moves while recording.
+      if (!frozen_) {
+        old_delay_ += size;
+        old_delay_r_ += size;
+      }
+      const int32_t head = (buffer->head() - 4 + buffer->size()) << 12;
+      // The oldest sample there is: further back is outside the memory.
+      const float oldest = static_cast<float>(buffer->size() - 4);
+      for (size_t i = 0; i < size && old_left_; ++i) {
+        const float gain = static_cast<float>(--old_left_) / kCrossfadeDuration;
+        old_delay_ -= old_speed_;
+        CONSTRAIN(old_delay_, 0.0f, oldest);
+        old_delay_r_ -= old_speed_;
+        CONSTRAIN(old_delay_r_, 0.0f, oldest);
+        const float l = ReadAt(
+            buffer[0], head - static_cast<int32_t>(old_delay_ * 4096.0f));
+        const float r = ReadAt(
+            buffer_r, head - static_cast<int32_t>(old_delay_r_ * 4096.0f));
+        out[2 * i] += (l - out[2 * i]) * gain;
+        out[2 * i + 1] += (r - out[2 * i + 1]) * gain;
+      }
+    }
+
+    // The step left where one fade cut another short is let down gently.
+    if (cut_short) {
+      step_[0] = last_[0] - out[0];
+      step_[1] = last_[1] - out[1];
+      step_left_ = static_cast<uint8_t>(kCrossfadeDuration);
+    }
+    for (size_t i = 0; i < size && step_left_; ++i) {
+      const float gain = static_cast<float>(step_left_--) / kCrossfadeDuration;
+      out[2 * i] += step_[0] * gain;
+      out[2 * i + 1] += step_[1] * gain;
+    }
+    last_[0] = out[2 * size - 2];
+    last_[1] = out[2 * size - 1];
+  }
+
+ private:
+  // Where the sound that is being left goes on, for Play(): how far behind the
+  // recording head, and how fast it moves.
+  void KeepOld(const Parameters& parameters, int32_t max_delay, float chained) {
+    if (frozen_) {
+      old_speed_ = synchronized_ ? 1.0f : SemitonesToRatio(parameters.pitch);
+      float behind = loop_duration_ - phase_;
+      if (was_reverse_) {
+        old_speed_ = -old_speed_;
+        behind = phase_;
+      }
+      old_delay_ = loop_point_ + behind;
+      old_delay_r_ = loop_point_r_ + behind;
+    } else {
+      old_speed_ = 1.0f;
+      old_delay_ = current_delay_;
+      old_delay_r_ = current_delay_r_;
+      if (num_channels_ == 1 && chained > 0.5f) {  // the mono ping-pong
+        old_delay_ = std::min(
+            old_delay_ + old_delay_r_, static_cast<float>(max_delay));
+      }
+      entering_ = true;
+    }
+    old_left_ = static_cast<uint8_t>(kCrossfadeDuration);
+  }
+
+  template<Resolution resolution>
+  void PlayNew(
+      const AudioBuffer<resolution>* buffer,
+      const Parameters& parameters,
+      float ping_pong_from,
+      float ping_pong_to,
+      float* out, size_t size) {
 
     loop_restarted_ = false;
     int32_t max_delay = buffer->size() - kCrossfadeDuration;
@@ -206,8 +302,12 @@ class LoopingSamplePlayer {
         tempo_ = TrackTempo(tap_delay_counter_, size);
         synchronized_ = true;
         tap_delay_ = tap_delay_counter_;
-        loop_reset_ = phase_;
-        phase_ = 0.0f;
+        // A beat just after a frozen loop's own restart would cut its crossfade
+        // off, which clicks: that restart serves for the beat.
+        if (!parameters.freeze || phase_ >= tail_duration_) {
+          loop_reset_ = phase_;
+          phase_ = 0.0f;
+        }
       }
       tap_counting_ = true;
       tap_delay_counter_ = 0;
@@ -426,12 +526,20 @@ class LoopingSamplePlayer {
           if (loop_reset_ >= loop_duration_) {
             loop_reset_ = loop_duration_;
           }
-          tail_start_ = loop_duration_ - loop_reset_ + loop_point_;
-          tail_start_r_ = loop_duration_ - loop_reset_ + loop_point_r_;
+          // A loop in reverse goes on backwards while it fades out.
+          const float behind = parameters.granular.reverse
+              ? loop_reset_
+              : loop_duration_ - loop_reset_;
+          tail_start_ = behind + loop_point_;
+          tail_start_r_ = behind + loop_point_r_;
           phase_ = 0.0f;
           tail_duration_ = std::min(
               kCrossfadeDuration,
               kCrossfadeDuration * phase_increment);
+          if (entering_) {
+            tail_duration_ = 0.0f;  // Play() fades the first one in
+            entering_ = false;
+          }
           loop_point_ = loop_point;
           loop_point_r_ = loop_point_r;
           loop_duration_ = loop_duration;
@@ -460,10 +568,13 @@ class LoopingSamplePlayer {
 
         if (gain != 1.0f) {
           gain = 1.0f - gain;
+          const float moved = parameters.granular.reverse ? phase_ : -phase_;
+          // In reverse it could run out of the memory's old end.
+          const float oldest = static_cast<float>(buffer->size() - 4);
           position = delay_int - static_cast<int32_t>(
-                (-phase_ + tail_start_) * 4096.0f);
+                std::min(moved + tail_start_, oldest) * 4096.0f);
           position_r = delay_int - static_cast<int32_t>(
-                (-phase_ + tail_start_r_) * 4096.0f);
+                std::min(moved + tail_start_r_, oldest) * 4096.0f);
           out[0] += buffer[0].ReadHermite((position >> 12), position << 4) *
               gain;
           out[1] += buffer_r.ReadHermite((position_r >> 12), position_r << 4) *
@@ -474,7 +585,6 @@ class LoopingSamplePlayer {
     }
   }
   
- private:
   // Monsoon: the multiple or division of the clock period a knob picks
   // (POSITION, DENSITY or SIZE), or the next shorter one that fits in the
   // memory.
@@ -712,6 +822,18 @@ class LoopingSamplePlayer {
   float tail_start_;
   float tail_duration_;
   float loop_reset_;
+
+  // Going in and out of FREEZE (see Play()).
+  float old_delay_;
+  float old_delay_r_;
+  float old_speed_;
+  float last_[2];
+  float step_[2];
+  uint8_t old_left_;
+  uint8_t step_left_;
+  bool frozen_ : 1;
+  bool was_reverse_ : 1;
+  bool entering_ : 1;
 
   // Monsoon: packed (bit fields, and bytes below) to make room for the
   // right channel's state above.
